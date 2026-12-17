@@ -382,6 +382,17 @@ struct nv_rs_dp_dsc_plan {
 	u32 pps[32];
 };
 
+static bool ca_multi;
+module_param(ca_multi, bool, 0444);
+MODULE_PARM_DESC(ca_multi, "GB202 two additional single-tile displays after the boot head");
+static bool hp_x34_165;
+module_param(hp_x34_165, bool, 0444);
+MODULE_PARM_DESC(hp_x34_165, "Use RGB 8 bpc on the HP X34 915870 kHz mode");
+
+static bool hp_sst_trial;
+module_param(hp_sst_trial, bool, 0444);
+MODULE_PARM_DESC(hp_sst_trial, "Try explicit DP SST setup on the single GB202 HP X34 test output");
+
 static bool virtual_display = true;
 module_param(virtual_display, bool, 0444);
 MODULE_PARM_DESC(virtual_display,
@@ -1660,7 +1671,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						}
 win_crc_notifier:
 						/* Allocate & bind per-head CRC32 DMA notifier (clc37dcrcnotif.h). */
-						if (nv_rs_modeset_dma_alloc(
+						/* C97D/CA7D have CRC surface addresses at 0x2150/54, not
+						 * SET_CONTEXT_DMA_CRC at 0x2180. Leave optional CRC off
+						 * until the address-based notifier is implemented. */
+						if (!nvdisp_core_is_c9_plus(dev) &&
+						    nv_rs_modeset_dma_alloc(
 							    dev->gpu_id, PAGE_SIZE,
 							    &dev->heads[h].crc_notifier_buf) == 0) {
 							u32 h_crc_mem = NV_KMS_H_CRC_MEM_BASE + h;
@@ -5317,7 +5332,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u32 link_bw;
 	u32 data;
 	u32 st;
-	bool flush_entered, flush_ok = true;
+	bool flush_entered, flush_ok = true, attached = true;
 	bool have_sink_caps, legacy_fallback, uncomp_exceeded;
 
 	if (out_plan)
@@ -5607,6 +5622,41 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 
 try_uncomp_sst:
+	/* Opt-in initial output only. SET_MANUAL_DISPLAYPORT changes the
+	 * whole device until reset. Never switch an already active display. */
+#ifdef __KERNEL__
+	if (hp_sst_trial && !dev->dp_manual_enabled && !prev_dsc_enabled &&
+	    dev->caps.core_channel_class == 0xca7dU && dpy_id == 0x800U &&
+	    head == 0U && mode && mode->hdisplay == 3440 && mode->vdisplay == 1440 &&
+	    (pclk_hz == 320790000ULL || (hp_x34_165 && pclk_hz == 915870000ULL)) && have_sink_caps && caps_ok && !uncomp_exceeded &&
+	    sink_max_bw == 0x1eU && sink_max_lanes == 4U && (rx_caps[1] & 0x80U)) {
+		u32 i, bw = 0, tu = 0, wm = 0, hb = 0, vb = 0;
+		int rc = 0;
+		u8 power = 0;
+
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; ++i) {
+			if (dev->heads[i].hw_active || dev->heads[i].hw_detach_pending)
+				return false;
+		}
+		if (!kms_dp_select_sst_rate(caps, caps_len, true, false,
+					    eff_max_bw, eff_max_lanes, mode,
+					    pclk_hz, req_bps, is_10bpc,
+					    &bw, &tu, &wm, &hb, &vb, &rc)) {
+			pr_warn_once("hpsst: preflight failed rc=%d\n", rc);
+			return false;
+		}
+		if (kms_dp_aux_transfer_gsp(dev, dpy_id, 0x600, &power, 1, false)) {
+			if ((power & 7) == 2 || (power & 7) == 5) {
+				power = (power & ~7U) | 1U;
+				if (!kms_dp_aux_transfer_gsp(dev, dpy_id, 0x600, &power, 1, true))
+					return false;
+				usleep_range(1000, 2000);
+			}
+		}
+		if (!kms_enable_dp_manual_mode_gsp(dev))
+			return false;
+	}
+#endif
 	if (prev_dsc_enabled)
 		kms_dp_mark_dsc_cleanup(dev, dpy_id, dpy_id, dpy_id);
 	if ((kms_dp_pending_dsc_mask(dev) & dpy_id) != 0U &&
@@ -5647,8 +5697,24 @@ try_uncomp_sst:
 
 		data = (link_bw << 8) | (eff_max_lanes & 0x1fU);
 
-		flush_entered = kms_set_sor_flush_mode_gsp(dev, sor, head, true);
-		if (dev->dp_manual_enabled && !flush_entered)
+		/* NVIDIA DP SST only flushes an attached head. After the
+		 * separate firmware detach, there is no active SOR to flush. */
+#ifdef __KERNEL__
+		if (hp_sst_trial && dpy_id == 0x800U && head == 0U && sor == 1U &&
+		    dev->caps.core_channel_class == 0xca7dU && !dev->heads[head].hw_active &&
+		    !dev->heads[head].hw_detach_pending && dev->heads[head].hw_dpy_id == dpy_id &&
+		    readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U) == 0U) {
+			attached = false;
+		}
+#endif
+#ifdef __KERNEL__
+		if (ca_multi && dpy_id == 0x200U && sor < 4U &&
+			dev->caps.core_channel_class == 0xca7dU && !dev->heads[head].hw_active &&
+			!(readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U) & 0xffU))
+			attached = false;
+#endif
+		flush_entered = attached && kms_set_sor_flush_mode_gsp(dev, sor, head, true);
+		if (dev->dp_manual_enabled && attached && !flush_entered)
 			return false;
 
 		memset(params, 0, sizeof(params));
@@ -5888,6 +5954,22 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 	return hs->hw_dsc_enabled || hs->hw_detach_pending;
 }
 
+/* The GOP can leave a core-to-window interlock set. Our independent
+ * updates have no matching interlocked window update (NVCA7D 0x218/21c).
+ * Clear both fields before the first detach and the following modeset. */
+static void hp_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
+{
+#ifdef __KERNEL__
+	if (hp_sst_trial && (head == 0U || ca_multi) && dev->caps.core_channel_class == 0xca7dU) {
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x218U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x21cU, 0U);
+	}
+#else
+	(void)dev;
+	(void)head;
+#endif
+}
+
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
  * DP sink DSC / GPU FEC link controls. */
@@ -5906,7 +5988,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
 
-	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U))
 		return false;
 	/* Tear down head audio only after confirming Core ring space for detach. */
 	kms_audio_disable_head(dev, hs, false);
@@ -5937,6 +6019,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	}
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
+	hp_independent_core_update(dev, head);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			NVDISP_CORE_UPDATE, 0U);
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
@@ -6090,6 +6173,27 @@ static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *dev, u32 dpy_id
 	return 0;
 }
 
+/* 915.87 MHz RGB needs 27.476 Gbit/s at 10 bpc but 21.981 at 8.
+ * Keep the rendering format and select the wire depth independently. */
+static bool hp_x34_rgb8(const struct nv_rs_kms_device *dev, u32 dpy, u32 type,
+						const struct nv_rs_kms_mode_timings *mode)
+{
+#ifdef __KERNEL__
+	/* Stay within HDMI 2.0 TMDS and DP 1.2 bandwidth for the side displays. */
+	if (ca_multi && dev->caps.core_channel_class == 0xca7dU &&
+		((dpy == 0x100U && type == NV_RS_KMS_CONN_HDMI) ||
+		 (dpy == 0x200U && type == NV_RS_KMS_CONN_DP)))
+		return true;
+	return hp_sst_trial && hp_x34_165 && dev->caps.core_channel_class == 0xca7dU &&
+		   type == NV_RS_KMS_CONN_DP && dpy == 0x800U && mode &&
+		   mode->hdisplay == 3440 && mode->vdisplay == 1440 &&
+		   mode->pixel_clock_khz == 915870U;
+#else
+	(void)dev; (void)dpy; (void)type; (void)mode;
+	return false;
+#endif
+}
+
 /* Side-effect-free mode validation shared between DRM mode_valid / atomic_check
  * and kms_hw_commit_head() (before quiescing any active head). Evaluates across
  * all eligible GPU SORs so a fallback connector sor_index with lower capability
@@ -6137,7 +6241,8 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	    connector_type != NV_RS_KMS_CONN_EDP)
 		return 0;
 
-	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format);
+	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format) &&
+			!hp_x34_rgb8(dev, dpy_id, connector_type, mode);
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 	sor_proto = kms_query_or_protocol_gsp(dev, dpy_id, connector_type, tmds_hz);
 	if (sor_proto != NVDISP_SOR_PROTO_DP_A && sor_proto != NVDISP_SOR_PROTO_DP_B)
@@ -6534,7 +6639,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * display command error on TU106, so the new ones must not be gated on
 		 * C67D. */
 		bool is_c57d_plus = dev->caps.core_channel_class >= 0xc57dU;
-		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
+		bool rgb8 = hp_x34_rgb8(dev, commit->dpy_id, commit->connector_type, m);
+		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format) && !rgb8;
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
 		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
 		u32 pclk_hi = (u32)((pclk_hz >> 31) & 0xfULL);
@@ -6581,8 +6687,55 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				return vrc;
 			}
 		}
+#ifdef __KERNEL__
+		/* The firmware can leave a running head with a scaled boot
+		 * viewport. Retire that binding in its own update, only when
+		 * the cache identifies this exact external DP output. */
+		if (hp_sst_trial && !dev->dp_manual_enabled &&
+		    dev->caps.core_channel_class == 0xca7dU && head == 0U &&
+		    commit->connector_type == NV_RS_KMS_CONN_DP && commit->dpy_id == 0x800U &&
+		    (pclk_hz == 320790000ULL || (hp_x34_165 && pclk_hz == 915870000ULL)) && !hs->hw_active && !hs->hw_dpy_id &&
+		    !hs->hw_detach_pending && max_sors > 1U) {
+			void __iomem *hb = core_ctrl + hbase;
+			u32 boot_id = readl(hb + NVDISP_HEAD_SET_DISPLAY_ID0);
+			u32 boot_sor = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE + 0x20U);
+			u32 owner = readl(core_ctrl + NVDISP_CORE_WIN_SET_CTRL_BASE);
+
+			if ((boot_id == commit->dpy_id ||
+			     (boot_id == 0 && dev->boot_display_mask == commit->dpy_id)) &&
+			    (boot_sor & 0xfffU) == 0x801U && (owner & 0xfU) == 0U) {
+				hs->hw_sor = 1U;
+				hs->hw_dpy_id = commit->dpy_id;
+				hs->hw_detach_pending = true;
+			}
+		}
+#endif
+		/* The boot display owns tiles/physical windows 0 and 1.
+		 * Use separate, unowned pairs for the other two heads. */
+		if (ca_multi && dev->caps.core_channel_class == 0xca7dU && head != 0U) {
+			u32 j, mask = BIT(head + 1U);
+
+			if (head > 2U || !dev->heads[0].hw_active ||
+				dev->heads[0].hw_dpy_id != 0x800U ||
+				(commit->dpy_id != 0x100U && commit->dpy_id != 0x200U))
+				return -EINVAL;
+			for (j = 0; j < 4U; j++)
+				if (j != head && (readl(core_ctrl + 0x2060U + j * 0x800U) & mask))
+					return -EBUSY;
+			for (j = 0; j < 8U; j++)
+				if (j != win && (readl(core_ctrl + 0x1014U + j * 0x80U) & mask))
+					return -EBUSY;
+		}
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
 			return -EBUSY;
+#ifdef __KERNEL__
+		if (hp_sst_trial && !dev->dp_manual_enabled && head == 0U &&
+		    dev->caps.core_channel_class == 0xca7dU && commit->dpy_id == 0x800U &&
+		    hs->hw_sor == 1U && hs->hw_dpy_id == commit->dpy_id && !hs->hw_active) {
+			/* GET catching PUT only confirms command consumption. */
+			msleep(40);
+		}
+#endif
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
 		/* Tear down prior audio only after mode validation, Core quiesce, and
@@ -6666,7 +6819,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
 		}
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
-					 hs->pending_dsc_plan.dsc_enabled ? 672U : 352U)) {
+					 hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
 			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
 			hs->hw_active = false;
 			hs->hw_dsc_enabled = false;
@@ -6674,6 +6827,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			return -EBUSY;
 		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
+		if (ca_multi && dev->caps.core_channel_class == 0xca7dU && head != 0U) {
+			u32 tile = head + 1U;
+
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x60U, BIT(tile));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x1014U + win * 0x80U, BIT(tile));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x6000U + tile * 0x200U,
+							(u32)m->hdisplay << 16);
+		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, head & 0xfU);
 		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel. */
@@ -6696,6 +6857,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				((sor_proto & 0xfU) << 8) | (1U << head));
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CONTROL_OR, ctrl_or);
+#ifdef __KERNEL__
+		if (hp_sst_trial && hp_x34_165 && (commit->dpy_id == 0x800U || ca_multi) &&
+			dev->caps.core_channel_class == 0xca7dU) {
+			/* NVCA7D_HEAD_SET_DITHER_CONTROL: 8-bit dynamic error accumulation. */
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x18U,
+							rgb8 && nvdisp_fourcc_is_10bpc(commit->fb_format) ? 0x11U : 0U);
+		}
+#endif
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CONTROL, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -6778,6 +6947,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		kms_hw_push_dsc_core(dev, hbase, &hs->pending_dsc_plan);
 		kms_hw_push_cursor_core(dev, hbase, commit);
 
+		hp_independent_core_update(dev, head);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
