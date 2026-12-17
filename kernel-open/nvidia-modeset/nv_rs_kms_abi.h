@@ -311,6 +311,9 @@ struct nv_rs_kms_ops {
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 };
 
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post);
+
 #define NV_RS_KMS_ABI_VERSION      2U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,

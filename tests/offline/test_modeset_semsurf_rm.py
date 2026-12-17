@@ -31,6 +31,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_destroy(",
                 "static u64 kms_semsurf_read(",
                 "static int kms_semsurf_signal(",
+                "int nv_rs_kms_semsurf_advance(",
                 "static int kms_semsurf_register_waiter(",
                 "static bool kms_semsurf_cancel_waiter(",
             )
@@ -239,6 +240,17 @@ int main(void)
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
 
+    /* Imported waits must register the pair, even if the input fence is ready. */
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == -EAGAIN);
+    next_ctrl_rc = 0U;
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == 0);
+    assert(last_ctrl_cmd == NV_SEMSURF_CMD_REGISTER_WAITER && last_ctrl_size == 32U);
+    assert(last_ctrl_words[0] == 2 && last_ctrl_words[1] == 101);
+    assert(last_ctrl_words[2] == 102 && last_ctrl_words[3] == 0);
+    assert(rm_slots[2] == 100);
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 102, 102) == -EINVAL);
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 103, 102) == -EINVAL);
+
     /* 5b. Non-RM local surface continues to use ss->values directly. */
     struct nv_rs_kms_semsurf *local = kzalloc(sizeof(*local), GFP_KERNEL);
     local->values = calloc(2, sizeof(u64));
@@ -247,6 +259,10 @@ int main(void)
     assert(kms_semsurf_signal(local, 1, 55) == 0);
     assert(kms_semsurf_read(local, 1) == 55ULL);
     assert(kms_semsurf_read(local, 2) == 0ULL);
+    assert(nv_rs_kms_semsurf_advance(local, 1, 56, 57) == -EAGAIN);
+    assert(kms_semsurf_read(local, 1) == 55ULL);
+    assert(nv_rs_kms_semsurf_advance(local, 1, 55, 57) == 0);
+    assert(kms_semsurf_read(local, 1) == 57ULL);
     kms_semsurf_destroy(&dev, local);
 
     /* 6. Destroy frees rm_semsurf_handle FIRST before memory handles and leaks 0 allocations. */

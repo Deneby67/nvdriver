@@ -7269,6 +7269,35 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 	return 0;
 }
 
+/* An imported sync fd is only one prerequisite. RM must also see
+ * the local timeline reach pre before advancing to post. No notification
+ * handle is needed for an auto-update, including the already-ready case.
+ */
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post)
+{
+	u64 params[4] = { index, pre, post, 0 };
+	u32 st;
+
+	if (!ss || pre >= post)
+		return -EINVAL;
+	if (!ss->rm_client || !ss->rm_semsurf_handle) {
+		/* Only software surfaces lack RM waiters. Never publish early. */
+		if (index >= ss->count)
+			return -EINVAL;
+		if (kms_semsurf_read(ss, index) < pre)
+			return -EAGAIN;
+		return kms_semsurf_signal(ss, index, post);
+	}
+
+	st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+			    NV_SEMSURF_CMD_REGISTER_WAITER, params, sizeof(params));
+	if (st == NV_ERR_BUSY_RETRY)
+		return -EAGAIN;
+	return st ? -EIO : 0;
+}
+EXPORT_SYMBOL(nv_rs_kms_semsurf_advance);
+
 static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
 				       nv_rs_kms_semsurf_cb_t cb, void *ctx,
