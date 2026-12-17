@@ -3562,6 +3562,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         caller: &Caller,
         top: &mut [u8],
+        os_desc: Option<&mut OsDescPin>,
     ) -> NvStatus {
         if top.len() < 0xb8 {
             return status::INVALID_PARAM_STRUCT;
@@ -3840,6 +3841,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             // NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR (27): translates to NV01_MEMORY_SYSTEM_OS_DESCRIPTOR (0x71).
             27 => {
+                let Some(range) = memory::os_desc_prepin(escape::RM_VID_HEAP_CONTROL, top) else {
+                    return status::NOT_SUPPORTED;
+                };
+                let Some(pin) = os_desc else {
+                    return status::NOT_SUPPORTED;
+                };
+                let token = match pin.take(range.address, range.pages, range.writable) {
+                    Ok(token) => token,
+                    Err(st) => return st,
+                };
+                let pinned = Caller {
+                    pinned: true,
+                    ..*caller
+                };
                 let flags = word(top, 0x30);
                 let h_mem = if (flags & FLAG_HANDLE_PROVIDED) != 0 {
                     word(top, 0x28)
@@ -3851,9 +3866,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_word(&mut block, 4, flags);
                 set_word(&mut block, 8, word(top, 0x34)); // attr
                 set_word(&mut block, 12, word(top, 0x38)); // attr2
-                set_quad(&mut block, 16, quad(top, 0x40)); // descriptor
+                set_quad(&mut block, 16, token); // pinned pages, never the user VA
                 set_quad(&mut block, 24, quad(top, 0x48)); // limit
-                set_word(&mut block, 32, word(top, 0x50)); // descriptorType
+                set_word(&mut block, 32, 1); // OS_PAGE_ARRAY
                 let mut req = Alloc {
                     root: h_root,
                     parent: h_parent,
@@ -3870,7 +3885,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let st = self
                     .server
-                    .alloc(caller, &mut req, true, &mut block, &mut bound);
+                    .alloc(&pinned, &mut req, true, &mut block, &mut bound);
+                if st != status::OK {
+                    os.unlock_user_pages(token, range.pages, range.writable);
+                }
                 set_word(top, 0x28, req.new);
                 st
             }
@@ -4952,7 +4970,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             // 0x4a NV_ESC_RM_VID_HEAP_CONTROL (`RmDeprecatedVidHeapControl`): NVOS32_PARAMETERS (0xb8 B, status at +0x14).
             escape::RM_VID_HEAP_CONTROL => {
-                let st = self.vid_heap_control(os, engine, caller, top);
+                let st = self.vid_heap_control(os, engine, caller, top, os_desc);
                 if st == status::OK {
                     let h_root = word(top, 0);
                     let h_parent = word(top, 4);
@@ -8621,6 +8639,54 @@ mod version_negotiation_tests {
             Err(status::INVALID_STATE)
         );
         assert_eq!(os.pin_calls, 0);
+    }
+
+    #[test]
+    fn nvos32_import_host_va() {
+        for fail in [false, true] {
+            let mut node = ControlNode::<0, 0>::new();
+            let (mut call, orig) = descriptor_allocation(&mut node, 0x1001);
+            call.escape = escape::RM_VID_HEAP_CONTROL;
+            call.control_node = true;
+            let mut top = [0u8; 0xb8];
+            top[..8].copy_from_slice(&orig[..8]);
+            set_word(&mut top, 8, 27);
+            set_word(&mut top, 0x28, word(&orig, 8));
+            set_word(&mut top, 0x30, 0x400d);
+            set_word(&mut top, 0x34, 0xaa80_0000);
+            set_word(&mut top, 0x38, 4);
+            set_quad(&mut top, 0x40, DESCRIPTOR_ADDRESS);
+            set_quad(&mut top, 0x48, DESCRIPTOR_PAGES * memory::PAGE_4K - 1);
+            let mut slot = pre_pin();
+            let mut os = TrackOs::default();
+            let mut bad = top;
+            set_word(&mut bad, 0x50, 1);
+            assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
+            set_quad(&mut bad, 0x48, u64::MAX);
+            set_word(&mut bad, 0x50, 0);
+            assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
+            assert!(memory::os_desc_prepin(call.escape, &top[..0x50]).is_none());
+            if fail {
+                set_word(&mut top, 4, 0xdead);
+            }
+            assert_eq!(
+                node.execute_full_with_file_owner(
+                    &mut os,
+                    &mut NoEngine,
+                    &call,
+                    call.caller.owner,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut UserWrites::default(),
+                    Some(&mut slot),
+                ),
+                0
+            );
+            assert!(slot.taken);
+            assert_eq!(word(&top, 0x14) != 0, fail);
+            assert_eq!(os.unlocked_len, usize::from(fail));
+        }
     }
 
     #[test]
