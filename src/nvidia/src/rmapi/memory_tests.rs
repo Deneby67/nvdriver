@@ -275,6 +275,33 @@ impl OsMemory for Recorder {
     fn unmap_video(&mut self, _: u32, _: u64) {}
 }
 
+#[test]
+fn imported_pages_release_respects_gpu_cacheability() {
+    use super::memory::{release, Backing, Object};
+    for gpu_cacheable in [false, true] {
+        let mut os = Recorder::default();
+        let object = Object {
+            client: 1,
+            handle: 2,
+            gpu: 0,
+            size: 4096,
+            backing: Backing::UserPages {
+                lock: 3,
+                pages: 3,
+                writable: true,
+                gpu_cacheable,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        release(&object, &mut os);
+        assert_eq!(os.flushes, usize::from(gpu_cacheable));
+        assert!(os.events[0].starts_with("os unregister-user-pages"));
+        assert!(os.events[1].starts_with("os unlock-user-pages"));
+    }
+}
+
 fn v100() -> Gpu {
     Gpu {
         card: CardInfo {

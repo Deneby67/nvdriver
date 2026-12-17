@@ -5870,6 +5870,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             lock: token,
             pages: token,
             writable: true,
+            gpu_cacheable: false,
         };
         self.register_external(
             client,
@@ -8540,12 +8541,53 @@ mod version_negotiation_tests {
                     lock: DESCRIPTOR_TOKEN,
                     pages: DESCRIPTOR_TOKEN,
                     writable: true,
+                    gpu_cacheable: false,
                 })
             )
         );
         assert!(slot.taken);
         assert_eq!(os.unlocked_len, 0);
         assert_eq!(os.pin_calls, 0);
+    }
+
+    #[test]
+    fn pinned_cache_default_allows_explicit_dma_overrides() {
+        let mut node = ControlNode::<0, 0>::new();
+        let (call, mut top) = descriptor_allocation(&mut node, 0x1001);
+        let flags = word(&top, 16) | 0x4_0000;
+        set_word(&mut top, 16, flags);
+        let mut slot = pre_pin();
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut TrackOs::default(),
+                &mut NoEngine,
+                &call,
+                call.caller.owner,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                Some(&mut slot),
+            ),
+            0
+        );
+        assert_eq!(NvStatus(word(&top, 40)), status::OK);
+        let obj = node
+            .classes
+            .memory
+            .find(word(&top, 0), word(&top, 8))
+            .unwrap();
+        let Backing::UserPages { gpu_cacheable, .. } = obj.backing else {
+            panic!()
+        };
+        assert!(gpu_cacheable);
+        // MAP_MEMORY_DMA 0x110 inherits the allocation default.
+        for (flags, volatile) in [(0x110, false), (0x40110, true), (0x20110, false)] {
+            let attrs =
+                memory::resolve_mapping_pte_attrs(true, flags, 0, true, gpu_cacheable, 0, 0)
+                    .unwrap();
+            assert_eq!(attrs.2, volatile);
+        }
     }
 
     #[test]

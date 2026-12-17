@@ -10230,6 +10230,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     lock,
                     pages,
                     writable: attr2 & 0x40_0000 == 0,
+                    gpu_cacheable: (attr2 >> 2) & 3 == 1,
                 },
                 p2p: 0,
                 device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,

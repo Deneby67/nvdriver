@@ -2722,6 +2722,8 @@ pub enum Backing {
         lock: OsToken,
         pages: OsToken,
         writable: bool,
+        /// NVOS32_ATTR2_GPU_CACHEABLE_YES. NVOS46 can override per mapping.
+        gpu_cacheable: bool,
     },
 }
 
@@ -7328,7 +7330,13 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             lock,
             pages,
             writable,
+            gpu_cacheable,
         } => {
+            // As for System, evict cached lines before the DMA mapping
+            // disappears and the pinned pages can be reused.
+            if gpu_cacheable {
+                os.flush_gpu_cache(object.gpu);
+            }
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
         }
@@ -7741,6 +7749,7 @@ mod tests {
             lock: 0x1234,
             pages: 0x5678,
             writable: true,
+            gpu_cacheable: false,
         };
         let object = |handle| Object {
             client: 1,
@@ -7764,6 +7773,7 @@ mod tests {
                 lock: 0x9abc,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             }
         ));
         assert!(!table.has_backing_ref(
@@ -9763,6 +9773,7 @@ mod tests {
                 lock: 1,
                 pages: 2,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -9802,6 +9813,7 @@ mod tests {
                 lock,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -9941,6 +9953,7 @@ mod tests {
             lock: 0xcafe_0001,
             pages: 16,
             writable: true,
+            gpu_cacheable: false,
         };
         let empty_vid = Backing::Video {
             offset: 0,
