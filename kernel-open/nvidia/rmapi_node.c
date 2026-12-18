@@ -10707,7 +10707,9 @@ static int nv_rs_desc_reply_pin(struct nv_rs_desc_reply *reply, void __user *use
         return -EFAULT;
     reply->offset = offset_in_page(start);
     count = DIV_ROUND_UP(reply->offset + size, PAGE_SIZE);
+    mmap_read_lock(current->mm);
     got = nv_rs_pin_user_pages(start & PAGE_MASK, count, FOLL_WRITE, reply->pages);
+    mmap_read_unlock(current->mm);
     if (got != count) {
         if (got > 0)
             unpin_user_pages(reply->pages, got);
@@ -10986,8 +10988,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         }
     }
     if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp)) {
-        /* Leave malformed lengths to the RM escape size check. */
-        if (request.command == 0x4a && request.size == 0xb8) {
+        if (request.command == 0x4a) {
             result = nv_rs_desc_reply_pin(&desc_reply, user, request.size);
             if (result)
                 goto out;

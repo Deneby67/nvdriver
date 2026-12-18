@@ -41,8 +41,12 @@ typedef unsigned char u8;
 struct page { u8 data[PAGE_SIZE]; };
 static struct page mem[2];
 static long available, pins;
+static int lock_depth;
+#define mmap_read_lock(mm) do { assert(lock_depth == 0); ++lock_depth; } while (0)
+#define mmap_read_unlock(mm) do { assert(lock_depth == 1); --lock_depth; } while (0)
 static long nv_rs_pin_user_pages(unsigned long start, unsigned count, int flags, struct page **pages)
 {
+    assert(lock_depth == 1);
     assert(flags == FOLL_WRITE && start == PAGE_SIZE && count <= 2);
     if (available < 0)
         return available;
@@ -53,6 +57,7 @@ static long nv_rs_pin_user_pages(unsigned long start, unsigned count, int flags,
 }
 static void unpin_user_pages(struct page **pages, unsigned count)
 {
+    assert(!lock_depth);
     assert(pages[0] == mem && pins == count);
     pins -= count;
 }
@@ -71,7 +76,7 @@ int main(void)
     void *cross = (void *)(2 * PAGE_SIZE - 4);
     for (available = -1; available < 2; available++) {
         assert(nv_rs_desc_reply_pin(&out, cross, sizeof(block)) == -EFAULT);
-        assert(!pins && !out.count);
+        assert(!lock_depth && !pins && !out.count);
     }
     assert(nv_rs_desc_reply_pin(&out, cross, sizeof(block)) == 0 && out.count == 2);
     nv_rs_desc_reply_copy(&out, block, sizeof(block));

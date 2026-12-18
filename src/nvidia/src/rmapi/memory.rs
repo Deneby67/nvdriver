@@ -2142,7 +2142,7 @@ pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
     // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
     // Only accept a complete virtual-address request for cached PCI memory.
     if escape == super::escape::RM_VID_HEAP_CONTROL {
-        if top.len() < 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
+        if top.len() != 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
             return None;
         }
         let attr = word(top, 0x34);

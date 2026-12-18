@@ -8666,6 +8666,11 @@ mod version_negotiation_tests {
             set_word(&mut bad, 0x50, 0);
             assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
             assert!(memory::os_desc_prepin(call.escape, &top[..0x50]).is_none());
+            assert!(memory::os_desc_prepin(call.escape, &top[..0xb7]).is_none());
+            let mut oversized = [0u8; 0xb9];
+            oversized[..top.len()].copy_from_slice(&top);
+            assert!(memory::os_desc_prepin(call.escape, &oversized).is_none());
+            assert!(memory::os_desc_prepin(call.escape, &top).is_some());
             if fail {
                 set_word(&mut top, 4, 0xdead);
             }
