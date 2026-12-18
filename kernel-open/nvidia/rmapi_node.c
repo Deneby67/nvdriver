@@ -10986,7 +10986,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         }
     }
     if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp)) {
-        if (request.command == 0x4a) {
+        /* Leave malformed lengths to the RM escape size check. */
+        if (request.command == 0x4a && request.size == 0xb8) {
             result = nv_rs_desc_reply_pin(&desc_reply, user, request.size);
             if (result)
                 goto out;
