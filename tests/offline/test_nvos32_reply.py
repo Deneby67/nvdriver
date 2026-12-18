@@ -51,7 +51,8 @@ typedef unsigned char u8;
 #define DIV_ROUND_UP(x, n) (((x) + (n) - 1) / (n))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (a) : (b))
 struct page { u8 data[PAGE_SIZE]; };
-static struct page mem[2];
+static struct page mem[2], replacement;
+static int remap = -1, dirty_count;
 static long available, pins;
 static int lock_depth;
 #define mmap_read_lock(mm) do { assert(lock_depth == 0); ++lock_depth; } while (0)
@@ -62,23 +63,24 @@ static long nv_rs_pin_user_pages(unsigned long start, unsigned count, int flags,
     assert(flags == FOLL_WRITE && start == PAGE_SIZE && count <= 2);
     if (available < 0)
         return available;
-    pins = available < count ? available : count;
-    for (int i = 0; i < pins; i++)
-        pages[i] = &mem[i];
-    return pins;
+    long got = available < count ? available : count;
+    pins += got;
+    for (int i = 0; i < got; i++)
+        pages[i] = i == remap ? &replacement : &mem[i];
+    return got;
 }
 static void unpin_user_pages(struct page **pages, unsigned count)
 {
     assert(!lock_depth);
-    assert(pages[0] == mem && pins == count);
+    assert(pages[0] && pins >= count);
     pins -= count;
 }
 static void unpin_user_pages_dirty_lock(struct page **pages, unsigned count, bool dirty)
 {
-    assert(dirty);
+    dirty_count += dirty;
     unpin_user_pages(pages, count);
 }
-#define memcpy_to_page(p, off, src, n) memcpy((p)->data + (off), src, n)
+#define memcpy_to_page(p, off, src, n) (assert(lock_depth == 1), memcpy((p)->data + (off), src, n))
 HELPERS
 int main(void)
 {
@@ -91,14 +93,28 @@ int main(void)
         assert(!lock_depth && !pins && !out.count);
     }
     assert(nv_rs_desc_reply_pin(&out, cross, sizeof(block)) == 0 && out.count == 2);
-    nv_rs_desc_reply_copy(&out, block, sizeof(block));
+    assert(nv_rs_desc_reply_copy(&out, cross, block, sizeof(block)));
     assert(!pins && !out.count);
     assert(!memcmp(mem[0].data + PAGE_SIZE - 4, block, 4));
     assert(!memcmp(mem[1].data, block + 4, sizeof(block) - 4));
     assert(!mem[0].data[PAGE_SIZE - 5] && !mem[1].data[sizeof(block) - 4]);
     assert(nv_rs_desc_reply_pin(&out, (void *)PAGE_SIZE, sizeof(block)) == 0 && out.count == 1);
-    nv_rs_desc_reply_copy(&out, block, sizeof(block));
+    assert(nv_rs_desc_reply_copy(&out, (void *)PAGE_SIZE, block, sizeof(block)));
     assert(!memcmp(mem[0].data, block, sizeof(block)) && !pins && !out.count);
+    assert(dirty_count == 2);
+    memset(mem, 0, sizeof(mem));
+    for (int fault = -2; fault < 2; fault++) {
+        available = 2;
+        remap = -1;
+        assert(!nv_rs_desc_reply_pin(&out, cross, sizeof(block)));
+        if (fault < 0)
+            available = fault == -2 ? -EFAULT : 1;
+        else
+            remap = fault;
+        assert(!nv_rs_desc_reply_copy(&out, cross, block, sizeof(block)));
+        assert(!lock_depth && !pins && !out.count && dirty_count == 2);
+        assert(!mem[0].data[PAGE_SIZE - 4] && !mem[1].data[0] && !replacement.data[0]);
+    }
     return 0;
 }
 """

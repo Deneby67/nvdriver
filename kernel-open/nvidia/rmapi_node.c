@@ -10719,15 +10719,31 @@ static int nv_rs_desc_reply_pin(struct nv_rs_desc_reply *reply, void __user *use
     return 0;
 }
 
-static void nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, const u8 *top, size_t size)
+static bool nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, void __user *user,
+                                  const u8 *top, size_t size)
 {
+    struct page *mapped[2];
     size_t first = min_t(size_t, size, PAGE_SIZE - reply->offset);
+    long got;
+    bool same;
 
-    memcpy_to_page(reply->pages[0], reply->offset, top, first);
-    if (size > first)
-        memcpy_to_page(reply->pages[1], 0, top + first, size - first);
-    unpin_user_pages_dirty_lock(reply->pages, reply->count, true);
+    /* Pins preserve pages, not their VA. Do not copy even the first part
+     * of the reply if a concurrent remap replaced either page. */
+    mmap_read_lock(current->mm);
+    got = nv_rs_pin_user_pages((unsigned long)user & PAGE_MASK, reply->count, FOLL_WRITE, mapped);
+    same = got == reply->count && mapped[0] == reply->pages[0] &&
+           (got == 1 || mapped[1] == reply->pages[1]);
+    if (same) {
+        memcpy_to_page(reply->pages[0], reply->offset, top, first);
+        if (size > first)
+            memcpy_to_page(reply->pages[1], 0, top + first, size - first);
+    }
+    mmap_read_unlock(current->mm);
+    if (got > 0)
+        unpin_user_pages(mapped, got);
+    unpin_user_pages_dirty_lock(reply->pages, reply->count, same);
     reply->count = 0;
+    return same;
 }
 
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
@@ -11114,9 +11130,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
 copy_top:
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
-    if (desc_reply.count) {
-        nv_rs_desc_reply_copy(&desc_reply, top, request.size);
-    } else if (copy_to_user(user, top, request.size)) {
+    if (desc_reply.count ? !nv_rs_desc_reply_copy(&desc_reply, user, top, request.size) :
+                           copy_to_user(user, top, request.size)) {
         result = -EFAULT;
         reply_copied = false;
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
