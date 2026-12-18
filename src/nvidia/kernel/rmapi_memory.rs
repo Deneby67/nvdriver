@@ -638,6 +638,10 @@ impl OsMemory for KernelOs {
         false
     }
     fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::ga10x::suspended_cache_clean(gpu) {
+            return true;
+        }
         if evict_sysmem(gpu) {
             return true;
         }

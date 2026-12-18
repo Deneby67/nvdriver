@@ -1982,11 +1982,23 @@ pub(crate) unsafe fn rollback_gsp_device_mirror(client: u32, object: u32) {
 pub(crate) unsafe fn on_ga10x_dma_quiesced(
     gpu_id: u32,
     retiring_regs: Option<crate::ga10x_gsp::Regs>,
+    suspend_owner: Option<&AtomicU32>,
 ) {
     unsafe {
         if let Some(node) = RMAPI_NODE_PTR.as_mut() {
             if let Some(regs) = retiring_regs {
-                node.classes.memory.retire_user_page_cache(gpu_id, || memory_os::evict_sysmem_regs(regs));
+                node.retire_user_page_cache(gpu_id, || {
+                    if !memory_os::evict_sysmem_regs(regs) {
+                        return false;
+                    }
+                    if let Some(owner) = suspend_owner {
+                        // Only permanent retirement clears the mapping preference.
+                        // A suspended GPU can reuse the same descriptors on resume.
+                        owner.store(gpu_id, Ordering::Release);
+                        return false;
+                    }
+                    true
+                });
             }
             node.recover_mem_mapper_map_pins(
                 &mut KernelOs,

@@ -13947,6 +13947,12 @@ void nv_rs_rmapi_node_exit(void)
                status);
         nv_rs_ext_release_wq_destroy();
         nv_rs_rmapi_trim_page_pools_impl(0, true);
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        mutex_lock(&nv_rs_sysmem_pool_lock);
+        if (!nv_rs_pool_claims[NV_RS_POOL_WB] && !nv_rs_sysmem_pool_len())
+            nv_rs_sysmem_pool_release_storage();
+        mutex_unlock(&nv_rs_sysmem_pool_lock);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return;
     }
     /* Every file is released by now, and with it every client and its memory objects: the

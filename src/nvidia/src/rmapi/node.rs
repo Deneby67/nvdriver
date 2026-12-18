@@ -6019,6 +6019,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    pub fn retire_user_page_cache(&mut self, gpu: u32, evict: impl FnOnce() -> bool) {
+        let exports = self.exports.slots.iter_mut().flatten().filter_map(|slot| {
+            let obj = slot.mem.as_mut()?;
+            Some((obj.gpu, &mut obj.backing))
+        });
+        self.classes.retire_user_page_cache(gpu, exports, evict);
+    }
+
     #[inline(never)]
     fn release_exported_object(
         classes: &mut GpuClasses<R, A>,
@@ -8400,6 +8408,9 @@ mod version_negotiation_tests {
         fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
             NoOs.reserve_page_tables(gpu, base, size)
         }
+        fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
+            self.supports_user_page_cache(gpu)
+        }
         fn flush_gpu_cache(&mut self, gpu: u32) {
             NoOs.flush_gpu_cache(gpu)
         }
@@ -8563,7 +8574,7 @@ mod version_negotiation_tests {
         let (call, mut top) = descriptor_allocation(&mut node, 0x1001);
         let flags = word(&top, 16) | 0x4_0000;
         set_word(&mut top, 16, flags);
-        let mut rejected = top;
+        let mut fallback = top;
         let mut unsupported = TrackOs {
             deny_user_cache: true,
             ..TrackOs::default()
@@ -8574,7 +8585,7 @@ mod version_negotiation_tests {
                 &mut NoEngine,
                 &call,
                 call.caller.owner,
-                &mut rejected,
+                &mut fallback,
                 &mut [],
                 &mut [],
                 &mut UserWrites::default(),
@@ -8582,15 +8593,27 @@ mod version_negotiation_tests {
             ),
             0
         );
-        assert_eq!(NvStatus(word(&rejected, 40)), status::NOT_SUPPORTED);
+        assert_eq!(NvStatus(word(&fallback, 40)), status::OK);
+        let client = word(&fallback, 0);
+        let handle = word(&fallback, 8);
+        let obj = node.classes.memory.find(client, handle).unwrap();
+        assert!(matches!(
+            obj.backing,
+            Backing::UserPages {
+                gpu_cacheable: false,
+                ..
+            }
+        ));
+        node.free_native_subtree(&mut unsupported, &mut NoEngine, client, handle);
         assert_eq!(
             &unsupported.unlocked[..unsupported.unlocked_len],
             &[DESCRIPTOR_TOKEN]
         );
         let mut slot = pre_pin();
+        let mut os = TrackOs::default();
         assert_eq!(
             node.execute_full_with_file_owner(
-                &mut TrackOs::default(),
+                &mut os,
                 &mut NoEngine,
                 &call,
                 call.caller.owner,
@@ -8623,6 +8646,8 @@ mod version_negotiation_tests {
                 assert!(attrs(2).unwrap().2);
             }
         }
+        node.free_native_subtree(&mut os, &mut NoEngine, word(&top, 0), word(&top, 8));
+        assert_eq!(&os.unlocked[..os.unlocked_len], &[DESCRIPTOR_TOKEN]);
     }
 
     #[test]
@@ -8851,6 +8876,32 @@ mod version_negotiation_tests {
             os.unlocked_len, 0,
             "export FD must keep external backing pinned"
         );
+
+        // The source is gone. Only the FD retains a cacheable descriptor.
+        let slot = node.exports.find_slot(os.export_owner, 0).unwrap();
+        let exported = node.exports.slots[slot]
+            .as_mut()
+            .unwrap()
+            .mem
+            .as_mut()
+            .unwrap();
+        let gpu = exported.gpu;
+        let Backing::UserPages { gpu_cacheable, .. } = &mut exported.backing else {
+            panic!()
+        };
+        *gpu_cacheable = true;
+        let mut attempts = 0;
+        for success in [false, true] {
+            node.retire_user_page_cache(gpu, || {
+                attempts += 1;
+                success
+            });
+            let saved = node.exports.slots[slot].unwrap().mem.unwrap();
+            assert!(
+                matches!(saved.backing, Backing::UserPages { gpu_cacheable, .. } if gpu_cacheable != success)
+            );
+        }
+        assert_eq!(attempts, 2);
 
         // Peer imports from FD 42 via 0x00003d06.
         let mut imp_top = [0u8; 32];

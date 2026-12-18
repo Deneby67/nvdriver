@@ -6496,15 +6496,35 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot]
     }
-    /// Called only after the retiring GPU has stopped DMA. Drop the cache
-    /// obligation on its existing handles only after eviction succeeds.
-    pub fn retire_user_page_cache(&mut self, gpu: u32, evict: impl FnOnce() -> bool) {
-        let mut cached = self
+    /// All copies refer to the same hardware cache. Evict once after DMA stops,
+    /// even when the last descriptor is held only by an export or a recovery pin.
+    pub(super) fn retire_user_page_cache<'a>(
+        &'a mut self,
+        gpu: u32,
+        retained: impl Iterator<Item = (u32, &'a mut Backing)>,
+        evict: impl FnOnce() -> bool,
+    ) {
+        let handles = self
             .objects
             .iter_mut()
             .flatten()
-            .filter_map(|obj| match &mut obj.backing {
-                Backing::UserPages { gpu_cacheable, .. } if obj.gpu == gpu && *gpu_cacheable => {
+            .map(|o| (o.gpu, &mut o.backing));
+        let pins = self
+            .export_pins
+            .iter_mut()
+            .flatten()
+            .map(|(owner, b)| (*owner, b));
+        let cpu = self
+            .cpu_map_pins
+            .iter_mut()
+            .flatten()
+            .map(|(_, owner, b)| (*owner, b));
+        let mut cached = handles
+            .chain(pins)
+            .chain(cpu)
+            .chain(retained)
+            .filter_map(|(owner, backing)| match backing {
+                Backing::UserPages { gpu_cacheable, .. } if owner == gpu && *gpu_cacheable => {
                     Some(gpu_cacheable)
                 }
                 _ => None,
@@ -9849,7 +9869,7 @@ mod tests {
     #[test]
     fn retiring_cache_requires_confirmation_for_the_original_gpu() {
         let mut table: Table = Table::new();
-        table.retire_user_page_cache(5, || panic!("no cached pages"));
+        table.retire_user_page_cache(5, core::iter::empty(), || panic!("no cached pages"));
         for handle in 1..=3 {
             let mut obj = user_pages_object(1, handle);
             if let Backing::UserPages { gpu_cacheable, .. } = &mut obj.backing {
@@ -9869,11 +9889,11 @@ mod tests {
                 }
             )
         };
-        table.retire_user_page_cache(5, || false);
+        table.retire_user_page_cache(5, core::iter::empty(), || false);
         assert!(cached(&table, 1) && cached(&table, 2));
-        table.retire_user_page_cache(5, || true);
+        table.retire_user_page_cache(5, core::iter::empty(), || true);
         assert!(!cached(&table, 1) && !cached(&table, 2) && cached(&table, 3));
-        table.retire_user_page_cache(5, || panic!("already evicted"));
+        table.retire_user_page_cache(5, core::iter::empty(), || panic!("already evicted"));
     }
 
     #[test]
