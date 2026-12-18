@@ -7224,29 +7224,42 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 	return val;
 }
 
-/* Enter with ss->lock held. Complete a chain even when the later
- * threshold was armed first. Each additional pass consumes a waiter.
+/* Sort software advances by threshold ahead of the FIFO of ordinary
+ * callbacks. The subsequence for any index is then monotonic, so even
+ * reverse-armed chains need only one pass with interrupts disabled.
  */
+static void kms_semsurf_link_local(struct nv_rs_kms_semsurf *ss,
+				   struct nv_rs_kms_semsurf_waiter *w)
+{
+	struct nv_rs_kms_semsurf_waiter *pos, *tmp;
+	struct list_head *before = &ss->waiters;
+
+	if (w->post) {
+		list_for_each_entry_safe(pos, tmp, &ss->waiters, link) {
+			if (!pos->post || pos->wait_value > w->wait_value) {
+				before = &pos->link;
+				break;
+			}
+		}
+	}
+	list_add_tail(&w->link, before);
+}
+
+/* Enter with ss->lock held and release it before notifying callbacks. */
 static void kms_semsurf_publish_unlock(struct nv_rs_kms_semsurf *ss, u64 index,
 				       u64 value, unsigned long flags)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
 	LIST_HEAD(ready);
-	bool raised;
 
-	do {
-		raised = false;
-		list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-			if (w->index != index || value < w->wait_value)
-				continue;
-			if (w->post > value) {
-				value = w->post;
-				raised = true;
-			}
-			w->armed = false;
-			list_move_tail(&w->link, &ready);
-		}
-	} while (raised);
+	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
+		if (w->index != index || value < w->wait_value)
+			continue;
+		if (w->post > value)
+			value = w->post;
+		w->armed = false;
+		list_move_tail(&w->link, &ready);
+	}
 	ss->values[index] = value;
 	spin_unlock_irqrestore(&ss->lock, flags);
 
@@ -7383,7 +7396,7 @@ static int kms_semsurf_arm(struct nv_rs_kms_semsurf *ss,
 		return 1; /* Already signaled. */
 	}
 	*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
-	list_add_tail(&w->link, &ss->waiters);
+	kms_semsurf_link_local(ss, w);
 	spin_unlock_irqrestore(&ss->lock, flags);
 
 	return 0;

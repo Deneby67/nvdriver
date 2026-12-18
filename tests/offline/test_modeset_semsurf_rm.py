@@ -30,6 +30,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_rm_callback_ex(",
                 "static void kms_semsurf_destroy(",
                 "static u64 kms_semsurf_read(",
+                "static void kms_semsurf_link_local(",
                 "static void kms_semsurf_publish_unlock(",
                 "static int kms_semsurf_signal(",
                 "static int kms_semsurf_arm(",
@@ -82,10 +83,11 @@ static inline void list_splice_init(struct list_head *l, struct list_head *h) {
     INIT_LIST_HEAD(l);
 }
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+static unsigned visits;
 #define list_for_each_entry_safe(pos, n, head, member) \
     for (pos = container_of((head)->next, typeof(*pos), member), \
          n = container_of(pos->member.next, typeof(*pos), member); \
-         &pos->member != (head); \
+         &pos->member != (head) && (++visits, 1); \
          pos = n, n = container_of(n->member.next, typeof(*n), member))
 
 typedef int spinlock_t;
@@ -284,6 +286,12 @@ int main(void)
     assert(kms_semsurf_read(local, 1) == 58ULL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 55, 57) == 0);
     assert(kms_semsurf_read(local, 1) == 58ULL);
+    for (u64 i = 20000; i; --i)
+        assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
+    visits = 0;
+    assert(nv_rs_kms_semsurf_advance(local, 0, 0, 1) == 0);
+    assert(visits == 40000); /* once to publish and once to release */
+    assert(kms_semsurf_read(local, 0) == 20001);
     kms_semsurf_destroy(&dev, local);
 
     /* 6. Destroy frees rm_semsurf_handle FIRST before memory handles and leaks 0 allocations. */
