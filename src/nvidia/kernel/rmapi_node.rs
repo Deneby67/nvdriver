@@ -1982,19 +1982,19 @@ pub(crate) unsafe fn rollback_gsp_device_mirror(client: u32, object: u32) {
 pub(crate) unsafe fn on_ga10x_dma_quiesced(
     gpu_id: u32,
     retiring_regs: Option<crate::ga10x_gsp::Regs>,
-    suspend_owner: Option<&AtomicU32>,
+    suspending: bool,
 ) {
     unsafe {
         if let Some(node) = RMAPI_NODE_PTR.as_mut() {
             if let Some(regs) = retiring_regs {
                 node.retire_user_page_cache(gpu_id, || {
-                    if !memory_os::evict_sysmem_regs(regs) {
+                    if !memory_os::flush_retiring_user_pages(gpu_id, regs) {
                         return false;
                     }
-                    if let Some(owner) = suspend_owner {
+                    if suspending {
                         // Only permanent retirement clears the mapping preference.
                         // A suspended GPU can reuse the same descriptors on resume.
-                        owner.store(gpu_id, Ordering::Release);
+                        memory_os::confirm_suspended_cache(gpu_id);
                         return false;
                     }
                     true
@@ -8230,7 +8230,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             ptr::drop_in_place(node);
             // The C exit path only drains the registry after a clean
             // shutdown. Never turn a quarantined page into a normal unpin.
-            if memory_os::USER_PIN_QUARANTINE.load(core::sync::atomic::Ordering::Acquire) {
+            if memory_os::user_pins_quarantined() {
                 return EBUSY;
             }
             return 0;

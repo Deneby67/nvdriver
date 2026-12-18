@@ -6519,19 +6519,23 @@ impl<A: RmAlloc> Table<A> {
             .iter_mut()
             .flatten()
             .map(|(_, owner, b)| (*owner, b));
-        let mut cached = handles
-            .chain(pins)
-            .chain(cpu)
-            .chain(retained)
-            .filter_map(|(owner, backing)| match backing {
-                Backing::UserPages { gpu_cacheable, .. } if owner == gpu && *gpu_cacheable => {
-                    Some(gpu_cacheable)
-                }
-                _ => None,
-            })
-            .peekable();
-        if cached.peek().is_some() && evict() {
-            for flag in cached {
+        let mut cached =
+            handles
+                .chain(pins)
+                .chain(cpu)
+                .chain(retained)
+                .filter_map(|(owner, backing)| match backing {
+                    Backing::UserPages { gpu_cacheable, .. } if owner == gpu && *gpu_cacheable => {
+                        Some(gpu_cacheable)
+                    }
+                    _ => None,
+                });
+        let Some(first) = cached.next() else {
+            return;
+        };
+        if evict() {
+            *first = false;
+            for flag in &mut cached {
                 *flag = false;
             }
         }

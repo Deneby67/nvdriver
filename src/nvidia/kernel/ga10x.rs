@@ -86,9 +86,6 @@ struct Slot {
     gpu: AtomicPtr<Ga10xGpu>,
     pci_token: AtomicUsize,
     dsn: AtomicU64,
-    // A clean suspend can outlive the published GSP. The next boot
-    // invalidates this confirmation before any new DMA is possible.
-    suspended_cache_owner: AtomicU32,
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
 }
@@ -100,12 +97,18 @@ const EMPTY: Slot = Slot {
     gpu: AtomicPtr::new(ptr::null_mut()),
     pci_token: AtomicUsize::new(0),
     dsn: AtomicU64::new(0),
-    suspended_cache_owner: AtomicU32::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 impl Slot {
+    fn begin_boot(&self, gpu_id: u32) {
+        crate::rmapi_node::memory_os::invalidate_suspended_cache(gpu_id);
+        self.gpu_id.store(gpu_id, Ordering::Relaxed);
+        self.dma_leaked.store(false, Ordering::Relaxed);
+        self.state.store(BOOTING, Ordering::Release);
+    }
+
     fn same_device(&self, pci: usize, dsn: u64) -> bool {
         let token = self.pci_token.load(Ordering::Relaxed);
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
@@ -2737,16 +2740,6 @@ pub(crate) fn any_active() -> bool {
         .any(|s| s.state.load(Ordering::Acquire) == ACTIVE)
 }
 
-pub(crate) fn suspended_cache_clean(gpu: u32) -> bool {
-    gpu != 0 && SLOTS.iter().any(|slot| slot.suspended_cache_owner.load(Ordering::Acquire) == gpu)
-}
-
-fn invalidate_suspended_cache(gpu: u32) {
-    for slot in &SLOTS {
-        let _ = slot.suspended_cache_owner.compare_exchange(gpu, 0, Ordering::AcqRel, Ordering::Relaxed);
-    }
-}
-
 pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
@@ -2814,11 +2807,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         .iter()
         .find(|s| s.state.load(Ordering::Acquire) == FREE)
         .ok_or(-28)?;
-    invalidate_suspended_cache(gpu_id);
-    slot.suspended_cache_owner.store(0, Ordering::Release);
-    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
-    slot.dma_leaked.store(false, Ordering::Relaxed);
-    slot.state.store(BOOTING, Ordering::Release);
+    slot.begin_boot(gpu_id);
     // recorded only here, once every check that refuses without touching the GPU has passed: an open refused
     // above (quarantine, no slot, a racing boot) does not use up the GPU's one GMCAPI boot
     if ga10x_gsp::gmc_active() && gmc_tried_before(gpu_id, cur_dsn) {
@@ -3212,7 +3201,7 @@ fn end_with_restore(
                     crate::rmapi_node::on_ga10x_dma_quiesced(
                         gpu_id,
                         retiring_regs,
-                        (!removing).then_some(&s.suspended_cache_owner),
+                        !removing,
                     )
                 };
             }
@@ -3495,7 +3484,6 @@ pub(crate) fn reset_slots_for_test() {
     for s in SLOTS.iter() {
         s.gpu.store(ptr::null_mut(), Ordering::Relaxed);
         s.gpu_id.store(0, Ordering::Relaxed);
-        s.suspended_cache_owner.store(0, Ordering::Relaxed);
         s.pci_token.store(0, Ordering::Relaxed);
         s.dsn.store(0, Ordering::Relaxed);
         s.dma_leaked.store(false, Ordering::Relaxed);
@@ -3601,15 +3589,23 @@ mod tests {
 
     #[test]
     fn suspended_writeback_expires_before_reboot_even_in_another_slot() {
+        use crate::rmapi_node::memory_os::{confirm_suspended_cache, suspended_cache_clean};
+
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
-        SLOTS[1].suspended_cache_owner.store(7, Ordering::Release);
+        confirm_suspended_cache(7);
         assert!(suspended_cache_clean(7));
         assert!(!suspended_cache_clean(0));
-        invalidate_suspended_cache(8);
+        SLOTS[1].begin_boot(8);
         assert!(suspended_cache_clean(7));
-        invalidate_suspended_cache(7);
+        confirm_suspended_cache(8);
+        SLOTS[1].finish_teardown(0, 0, false, 0);
+        SLOTS[0].begin_boot(7);
         assert!(!suspended_cache_clean(7));
+        assert!(suspended_cache_clean(8));
+        SLOTS[1].begin_boot(8);
+        assert!(!suspended_cache_clean(8));
+        reset_slots_for_test();
     }
 
     #[test]
