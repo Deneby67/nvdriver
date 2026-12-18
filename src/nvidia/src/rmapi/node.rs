@@ -2845,17 +2845,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     status::INVALID_ARGUMENT
                 }
             }
-            Backing::UserPages { pages, .. } => {
-                if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
+            Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } => {
+                match memory::user_page_pte_attrs(
                     plan.turing_plus,
                     plan.flags,
                     plan.kind_override,
-                    true,
-                    false,
-                    0,
                     plan.virt_kind,
+                    plan.mem.gpu,
+                    plan.gpu,
+                    gpu_cacheable,
                 ) {
-                    engine.map_space_sysmem_with_flags(
+                    Ok((pte_kind, read_only, volatile)) => engine.map_space_sysmem_with_flags(
                         plan.gpu,
                         plan.space_pdb,
                         plan.va_aligned,
@@ -2866,9 +2870,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         read_only,
                         volatile,
                         plan.dma_sparse,
-                    )
-                } else {
-                    status::INVALID_ARGUMENT
+                    ),
+                    Err(st) => st,
                 }
             }
             Backing::Video { pte_kind, .. } => {
@@ -8612,14 +8615,13 @@ mod version_negotiation_tests {
         // MAP_MEMORY_DMA 0x110 inherits the allocation default.
         for (flags, volatile) in [(0x110, false), (0x40110, true), (0x20110, false)] {
             let attrs =
-                memory::resolve_mapping_pte_attrs(true, flags, 0, true, gpu_cacheable, 0, 0)
-                    .unwrap();
-            assert_eq!(attrs.2, volatile);
-            assert!(attrs.2 || memory::user_page_cache_allowed(1, 1, gpu_cacheable));
-            assert_eq!(
-                attrs.2 || memory::user_page_cache_allowed(1, 2, gpu_cacheable),
-                volatile
-            );
+                |target| memory::user_page_pte_attrs(true, flags, 0, 0, 1, target, gpu_cacheable);
+            assert_eq!(attrs(1).unwrap().2, volatile);
+            if flags == 0x20110 {
+                assert_eq!(attrs(2), Err(status::NOT_SUPPORTED));
+            } else {
+                assert!(attrs(2).unwrap().2);
+            }
         }
     }
 

@@ -313,16 +313,20 @@ pub(super) static USER_PIN_QUARANTINE: core::sync::atomic::AtomicBool =
 fn evict_sysmem(_gpu: u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
-        use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
-        let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-        return nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
-            |reg| g.mem.regs.try_rd(reg).ok(),
-            || now_ns() >= deadline,
-        );
+        return evict_sysmem_regs(g.mem.regs);
     }
     false
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(super) fn evict_sysmem_regs(regs: crate::ga10x_gsp::Regs) -> bool {
+    use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+    let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
+    nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+        |reg| regs.try_rd(reg).ok(),
+        || now_ns() >= deadline,
+    )
+}
 
 /// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
 /// byte offset, or a channel USERD offset), refusing requests outside the identity window.

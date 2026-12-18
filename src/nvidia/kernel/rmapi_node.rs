@@ -1979,9 +1979,15 @@ pub(crate) unsafe fn rollback_gsp_device_mirror(client: u32, object: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
+pub(crate) unsafe fn on_ga10x_dma_quiesced(
+    gpu_id: u32,
+    retiring_regs: Option<crate::ga10x_gsp::Regs>,
+) {
     unsafe {
         if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            if let Some(regs) = retiring_regs {
+                node.classes.memory.retire_user_page_cache(gpu_id, || memory_os::evict_sysmem_regs(regs));
+            }
             node.recover_mem_mapper_map_pins(
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),

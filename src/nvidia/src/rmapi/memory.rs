@@ -6496,6 +6496,27 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot]
     }
+    /// Called only after the retiring GPU has stopped DMA. Drop the cache
+    /// obligation on its existing handles only after eviction succeeds.
+    pub fn retire_user_page_cache(&mut self, gpu: u32, evict: impl FnOnce() -> bool) {
+        let mut cached = self
+            .objects
+            .iter_mut()
+            .flatten()
+            .filter_map(|obj| match &mut obj.backing {
+                Backing::UserPages { gpu_cacheable, .. } if obj.gpu == gpu && *gpu_cacheable => {
+                    Some(gpu_cacheable)
+                }
+                _ => None,
+            })
+            .peekable();
+        if cached.peek().is_some() && evict() {
+            for flag in cached {
+                *flag = false;
+            }
+        }
+    }
+
     pub fn client_has_gpu(&self, client: u32, gpu_id: u32) -> bool {
         if client == 0 || gpu_id == 0 {
             return false;
@@ -7637,6 +7658,33 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
 /// ForceCached nor an unidentified VA space may add a new cache owner.
 pub fn user_page_cache_allowed(owner: u32, target: u32, gpu_cacheable: bool) -> bool {
     gpu_cacheable && owner != 0 && owner == target
+}
+
+/// Inherit the uncached default on a foreign GPU. A forced cached
+/// mapping must have a matching release-time writeback owner.
+pub fn user_page_pte_attrs(
+    turing_plus: bool,
+    flags: u32,
+    kind_override: u32,
+    virt_kind: u8,
+    owner: u32,
+    target: u32,
+    gpu_cacheable: bool,
+) -> Result<(u8, bool, bool), NvStatus> {
+    let eligible = user_page_cache_allowed(owner, target, gpu_cacheable);
+    let attrs = resolve_mapping_pte_attrs(
+        turing_plus,
+        flags,
+        kind_override,
+        true,
+        eligible,
+        0,
+        virt_kind,
+    )?;
+    if !eligible && !attrs.2 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    Ok(attrs)
 }
 
 /// Tests whether the object belongs to the GPU. Video memory is local to its GPU.
@@ -9796,6 +9844,36 @@ mod tests {
             device_read_only: false,
             duped: false,
         }
+    }
+
+    #[test]
+    fn retiring_cache_requires_confirmation_for_the_original_gpu() {
+        let mut table: Table = Table::new();
+        table.retire_user_page_cache(5, || panic!("no cached pages"));
+        for handle in 1..=3 {
+            let mut obj = user_pages_object(1, handle);
+            if let Backing::UserPages { gpu_cacheable, .. } = &mut obj.backing {
+                *gpu_cacheable = true;
+            }
+            if handle == 3 {
+                obj.gpu = 6;
+            }
+            table.insert(obj).unwrap();
+        }
+        let cached = |table: &Table, handle| {
+            matches!(
+                table.find(1, handle).unwrap().backing,
+                Backing::UserPages {
+                    gpu_cacheable: true,
+                    ..
+                }
+            )
+        };
+        table.retire_user_page_cache(5, || false);
+        assert!(cached(&table, 1) && cached(&table, 2));
+        table.retire_user_page_cache(5, || true);
+        assert!(!cached(&table, 1) && !cached(&table, 2) && cached(&table, 3));
+        table.retire_user_page_cache(5, || panic!("already evicted"));
     }
 
     #[test]

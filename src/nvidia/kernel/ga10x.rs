@@ -3174,10 +3174,15 @@ fn end_with_restore(
             let mut dsn = 0u64;
             let mut gmc = false;
             let mut stopped = false;
+            let mut retiring_regs = None;
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 pci_raw = h.get().pci;
                 gmc = h.get().gmc();
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
+                // The boot ID lives in GSP state, but BAR0 is leased until PCI removal.
+                if removing && h.get().is_gb20x() {
+                    retiring_regs = Some(h.get().mem.regs);
+                }
                 (dma_leaked, pending_hbm) = h.get().teardown();
                 stopped = true;
                 if dma_leaked {
@@ -3187,7 +3192,7 @@ fn end_with_restore(
             dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
-                unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+                unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id, retiring_regs) };
             }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
