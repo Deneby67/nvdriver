@@ -306,6 +306,24 @@ pub(crate) fn read_kernel_callback_ex_ptr(addr: u64) -> Option<(u64, u64)> {
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
 pub struct KernelOs;
 
+pub(super) static USER_PIN_QUARANTINE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// The node mutex keeps the published GPU alive until eviction completes.
+fn evict_sysmem(_gpu: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
+        use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+        let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
+        return nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+            |reg| g.mem.regs.try_rd(reg).ok(),
+            || now_ns() >= deadline,
+        );
+    }
+    false
+}
+
+
 /// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
 /// byte offset, or a channel USERD offset), refusing requests outside the identity window.
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
@@ -615,21 +633,17 @@ impl OsMemory for KernelOs {
         #[cfg(nv_rs_edu_guest)]
         false
     }
-    /// The node mutex keeps the published GPU alive until eviction completes.
-    fn flush_user_page_cache(&mut self, _gpu: u32) -> bool {
-        #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
-            use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
-            let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-            return nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
-                |reg| g.mem.regs.try_rd(reg).ok(),
-                || now_ns() >= deadline,
-            );
+    fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
+        if evict_sysmem(gpu) {
+            return true;
         }
+        // Shutdown's catch-all allocation drain cannot distinguish an
+        // unconfirmed pin or its backing allocations from ordinary leaks.
+        USER_PIN_QUARANTINE.store(true, core::sync::atomic::Ordering::Release);
         false
     }
     fn flush_gpu_cache(&mut self, gpu: u32) {
-        let _ = self.flush_user_page_cache(gpu);
+        let _ = evict_sysmem(gpu);
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }

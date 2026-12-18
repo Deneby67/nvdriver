@@ -13939,7 +13939,7 @@ void nv_rs_rmapi_node_exit(void)
      * pages before returning from module exit (even if engine retirement was unconfirmed). */
     nv_rs_pat_pool_exit();
     if (status) {
-        pr_err("nvidia_rs: RMAPI node shutdown refused, engine retirement unconfirmed (%d)\n",
+        pr_err("nvidia_rs: RMAPI allocation drain skipped, engine retirement or page writeback unconfirmed (%d)\n",
                status);
         return;
     }

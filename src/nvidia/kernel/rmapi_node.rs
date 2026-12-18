@@ -33,7 +33,6 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
-#[cfg(not(nv_rs_edu_guest))]
 const EBUSY: i32 = -16;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
@@ -8201,6 +8200,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 RMAPI_NODE_PTR = ptr::null_mut();
             }
             ptr::drop_in_place(node);
+            // The C exit path only drains the registry after a clean
+            // shutdown. Never turn a quarantined page into a normal unpin.
+            if memory_os::USER_PIN_QUARANTINE.load(core::sync::atomic::Ordering::Acquire) {
+                return EBUSY;
+            }
             return 0;
         }
         #[cfg(not(nv_rs_edu_guest))]

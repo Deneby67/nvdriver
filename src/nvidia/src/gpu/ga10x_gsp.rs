@@ -660,7 +660,8 @@ pub fn gb20x_evict_sysmem(
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
 ) -> bool {
-    let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
+    let mut read =
+        |reg| read(reg).filter(|&value| !crate::gpu::bar0_poll::is_pri_fault_word(value));
     for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
         let Some(start) = read(request) else {
             return false;
@@ -3922,6 +3923,22 @@ mod tests {
                 || panic!("polled after bus loss"),
             ));
             assert_eq!(reads.len(), usize::from(start == u32::MAX));
+        }
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_rejects_pri_faults_at_each_stage() {
+        for fault in 0..6 {
+            let mut sample = 0;
+            assert!(!gb20x_evict_sysmem(
+                |_| {
+                    let bad = sample == fault;
+                    sample += 1;
+                    Some(if bad { 0xbadf_1100 } else { 0 })
+                },
+                || panic!("polled after a PRI fault"),
+            ));
+            assert_eq!(sample, fault + 1);
         }
     }
 

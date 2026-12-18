@@ -7633,6 +7633,12 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
     Ok(flags & !(3 << 15) | 1 << 15)
 }
 
+/// Only the owner has a writeback obligation at final release. Volatile
+/// user-page mappings may still use another GPU's IOMMU.
+pub fn user_page_mapping_allowed(owner: u32, target: u32, volatile: bool) -> bool {
+    volatile || owner == target
+}
+
 /// Tests whether the object belongs to the GPU. Video memory is local to its GPU.
 /// Stock maps system memory, including pinned user pages, through the target GPU's IOMMU.
 pub fn usable_on_gpu(obj: &Object, gpu: u32) -> bool {
