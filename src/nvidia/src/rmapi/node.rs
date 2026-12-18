@@ -8311,6 +8311,7 @@ mod version_negotiation_tests {
 
     #[derive(Default)]
     struct TrackOs {
+        user_cache: bool,
         pin_calls: usize,
         io_lookups: usize,
         export_fd: i32,
@@ -8319,6 +8320,9 @@ mod version_negotiation_tests {
         unlocked_len: usize,
     }
     impl OsMemory for TrackOs {
+        fn supports_user_page_cache(&self, _: u32) -> bool {
+            self.user_cache
+        }
         fn alloc_pages(
             &mut self,
             gpu: u32,
@@ -8556,10 +8560,34 @@ mod version_negotiation_tests {
         let (call, mut top) = descriptor_allocation(&mut node, 0x1001);
         let flags = word(&top, 16) | 0x4_0000;
         set_word(&mut top, 16, flags);
+        let mut rejected = top;
+        let mut unsupported = TrackOs::default();
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut unsupported,
+                &mut NoEngine,
+                &call,
+                call.caller.owner,
+                &mut rejected,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                Some(&mut pre_pin()),
+            ),
+            0
+        );
+        assert_eq!(NvStatus(word(&rejected, 40)), status::NOT_SUPPORTED);
+        assert_eq!(
+            &unsupported.unlocked[..unsupported.unlocked_len],
+            &[DESCRIPTOR_TOKEN]
+        );
         let mut slot = pre_pin();
         assert_eq!(
             node.execute_full_with_file_owner(
-                &mut TrackOs::default(),
+                &mut TrackOs {
+                    user_cache: true,
+                    ..TrackOs::default()
+                },
                 &mut NoEngine,
                 &call,
                 call.caller.owner,

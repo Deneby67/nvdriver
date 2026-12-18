@@ -101,6 +101,7 @@ struct Recorder {
     bytes: BTreeMap<u64, u64>,
     events: Vec<String>,
     flushes: usize,
+    fail_writeback: bool,
     context_status: u32,
     lock_status: u32,
 }
@@ -266,6 +267,10 @@ impl OsMemory for Recorder {
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
+    fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
+        self.flush_gpu_cache(gpu);
+        !self.fail_writeback
+    }
     fn flush_gpu_cache(&mut self, _: u32) {
         self.flushes += 1;
     }
@@ -299,6 +304,15 @@ fn imported_pages_release_respects_gpu_cacheability() {
         assert_eq!(os.flushes, usize::from(gpu_cacheable));
         assert!(os.events[0].starts_with("os unregister-user-pages"));
         assert!(os.events[1].starts_with("os unlock-user-pages"));
+        if gpu_cacheable {
+            let mut failed = Recorder {
+                fail_writeback: true,
+                ..Recorder::default()
+            };
+            release(&object, &mut failed);
+            assert_eq!(failed.flushes, 1);
+            assert!(failed.events.is_empty());
+        }
     }
 }
 

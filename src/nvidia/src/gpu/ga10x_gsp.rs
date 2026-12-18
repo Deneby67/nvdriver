@@ -655,27 +655,32 @@ impl VfTlbInvalidate {
 }
 
 /// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
-/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
-/// operation status, including a timeout, but attachment loss ends MMIO.
+/// Only a completed token for every operation permits releasing a user pin.
 pub fn gb20x_evict_sysmem(
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
-) {
+) -> bool {
     let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
     for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
-        let Some(start) = read(request) else { return };
+        let Some(start) = read(request) else {
+            return false;
+        };
         let mut last = false;
         loop {
             let Some(done) = read(request + 4) else {
-                return;
+                return false;
             };
-            if xal_uflush_completed(start, done) || last {
+            if xal_uflush_completed(start, done) {
                 break;
+            }
+            if last {
+                return false;
             }
             last = expired();
             core::hint::spin_loop();
         }
     }
+    true
 }
 
 /// `NV_UFLUSH_FB_FLUSH`: writing 1 starts an FB flush, which is busy while bits 1:0 are set.
@@ -3912,12 +3917,22 @@ mod tests {
     fn gb20x_evict_sysmem_stops_on_bus_loss() {
         for start in [u32::MAX, 201] {
             let mut reads = [start, u32::MAX].into_iter();
-            gb20x_evict_sysmem(
+            assert!(!gb20x_evict_sysmem(
                 |_| Some(reads.next().unwrap()),
                 || panic!("polled after bus loss"),
-            );
+            ));
             assert_eq!(reads.len(), usize::from(start == u32::MAX));
         }
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_timeout_is_not_completion() {
+        let mut reads = [7, 0x8000_0007, 0x8000_0007].into_iter();
+        assert!(!gb20x_evict_sysmem(
+            |_| Some(reads.next().unwrap()),
+            || true
+        ));
+        assert_eq!(reads.len(), 0);
     }
 
     #[test]
@@ -3934,14 +3949,14 @@ mod tests {
         ]
         .into_iter();
         let mut timeouts = [false, true].into_iter();
-        gb20x_evict_sysmem(
+        assert!(gb20x_evict_sysmem(
             |reg| {
                 let (expected, value) = reads.next().unwrap();
                 assert_eq!(reg, expected);
                 Some(value)
             },
             || timeouts.next().unwrap(),
-        );
+        ));
         assert_eq!((reads.len(), timeouts.len()), (0, 0));
     }
 

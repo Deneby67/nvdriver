@@ -2282,6 +2282,14 @@ pub trait OsMemory {
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
     fn flush_gpu_cache(&mut self, gpu: u32);
+
+    /// Imported pages need a confirmed writeback before dropping the pin.
+    fn supports_user_page_cache(&self, _gpu: u32) -> bool {
+        false
+    }
+    fn flush_user_page_cache(&mut self, _gpu: u32) -> bool {
+        false
+    }
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -7334,8 +7342,11 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
         } => {
             // As for System, evict cached lines before the DMA mapping
             // disappears and the pinned pages can be reused.
-            if gpu_cacheable {
-                os.flush_gpu_cache(object.gpu);
+            if gpu_cacheable && !os.flush_user_page_cache(object.gpu) {
+                // The OS still owns the DMA registration and pin. Quarantine
+                // them on device loss or timeout instead of recycling pages
+                // that the GPU may still write back.
+                return;
             }
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);

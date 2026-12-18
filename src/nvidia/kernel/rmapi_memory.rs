@@ -609,17 +609,27 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
+    fn supports_user_page_cache(&self, _gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        return crate::ga10x::get(_gpu).is_some_and(|g| g.is_gb20x());
+        #[cfg(nv_rs_edu_guest)]
+        false
+    }
     /// The node mutex keeps the published GPU alive until eviction completes.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
+    fn flush_user_page_cache(&mut self, _gpu: u32) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
             use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
             let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-            nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+            return nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
                 |reg| g.mem.regs.try_rd(reg).ok(),
                 || now_ns() >= deadline,
             );
         }
+        false
+    }
+    fn flush_gpu_cache(&mut self, gpu: u32) {
+        let _ = self.flush_user_page_cache(gpu);
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }

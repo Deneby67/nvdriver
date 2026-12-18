@@ -10210,6 +10210,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let gpu_cacheable = (attr2 >> 2) & 3 == 1;
+        if gpu_cacheable && !self.os.supports_user_page_cache(device.gpu_id) {
+            return status::NOT_SUPPORTED;
+        }
         let count = 1 + limit / 0x1000;
         let pages =
             match self
@@ -10230,7 +10234,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     lock,
                     pages,
                     writable: attr2 & 0x40_0000 == 0,
-                    gpu_cacheable: (attr2 >> 2) & 3 == 1,
+                    gpu_cacheable,
                 },
                 p2p: 0,
                 device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
