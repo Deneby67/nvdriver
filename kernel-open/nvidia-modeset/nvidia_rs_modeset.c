@@ -5735,8 +5735,9 @@ try_uncomp_sst:
 				usleep_range(1000, 2000);
 			}
 		}
-		/* Success latches manual mode. On rejection the existing
-		 * DP_CTRL path below still has RM-managed stream programming. */
+		/* Success latches device-wide manual mode until device reset, even
+		 * if later training fails and Core bindings are restored. On rejection
+		 * DP_CTRL below still has RM-managed stream programming. */
 		(void)kms_enable_dp_manual_mode_gsp(dev);
 	}
 rm_sst:
@@ -5751,8 +5752,8 @@ rm_sst:
 	 * automatic DP watermark programming for the device, so every subsequent SST stream
 	 * must validate and submit NV0073_CTRL_CMD_DP_CONFIG_STREAM (0x00731362). When the
 	 * lowest bitrate-fitting rate fails watermark/blanking checks (e.g. tight HBlank at
-	 * RBR), step up through higher supported rates before rejecting the mode. Pure
-	 * uncompressed sessions leave dp_manual_enabled=false and keep RM auto-watermarks. */
+	 * RBR), step up through higher supported rates before rejecting the mode. Uncompressed
+	 * sessions without boot takeover keep RM auto-watermarks. */
 	{
 		u32 tu = 0U, wm = 0U, hb = 0U, vb = 0U;
 		bool have_wm;
@@ -6282,7 +6283,9 @@ static int ca_secondary_tile(void __iomem *bar, u32 head, u32 win)
 }
 
 /* Only the hardware commit requires a running boot head. Atomic
- * validation checks the proposed state, including simultaneous enables. */
+ * validation checks the proposed state, including simultaneous enables.
+ * After boot-DP reconnect, existing side scanout may continue, but the next
+ * modeset must enable the boot output too or disable all heads. */
 static int ca_check_route(const struct nv_rs_kms_device *dev, u32 dpy, u32 head)
 {
 	u32 primary = dev->ca_boot_head;

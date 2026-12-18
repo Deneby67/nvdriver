@@ -3290,11 +3290,53 @@ static void nv_rs_drm_clear_master(struct nv_rs_drm_device *nv_dev)
 	mutex_unlock(&nv_dev->master_lock);
 }
 
+/* A published boot state can precede hardware programming by a nonblocking
+ * worker. Hold its CRTC lock to stabilize the prerequisite until state swap.
+ * Wait before entering KMS (and its commit_lock), without adding a boot flip.
+ */
+static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *nv_dev,
+				  nv_rs_drm_atomic_state_t *state, bool nonblock)
+{
+	u32 boot, dpy, sides, i;
+	struct drm_crtc_state *cs;
+	long ret;
+
+	if (!nv_dev->kms_dev)
+		return 0;
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (!dpy || boot >= nv_dev->num_heads ||
+	    drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[boot].base))
+		return 0;
+	for (i = 0; i < nv_dev->num_heads; i++) {
+		cs = drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[i].base);
+		if ((sides & BIT(i)) && cs && cs->active && drm_atomic_crtc_needs_modeset(cs))
+			break;
+	}
+	if (i == nv_dev->num_heads)
+		return 0;
+	ret = drm_modeset_lock(&nv_dev->crtcs[boot].base.mutex, state->acquire_ctx);
+	if (ret)
+		return (int)ret;
+	cs = nv_dev->crtcs[boot].base.state;
+	if (!cs || !cs->commit)
+		return 0;
+	if (nonblock)
+		return completion_done(&cs->commit->hw_done) ? 0 : -EBUSY;
+	ret = wait_for_completion_interruptible_timeout(&cs->commit->hw_done, 10 * HZ);
+	if (!ret)
+		return -ETIMEDOUT;
+	return ret < 0 ? (int)ret : 0;
+}
+
 static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 				   nv_rs_drm_atomic_state_t *state,
 				   bool nonblock)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	int ret = nv_rs_wait_boot_commit(nv_dev, state, nonblock);
+
+	if (ret)
+		return ret;
 
 	/* DRM core enforces drm_is_current_master(file_priv) before invoking
 	 * .atomic_commit from userspace (current->mm != NULL), which allows both
