@@ -10688,6 +10688,46 @@ static noinline int nv_rs_rmapi_hint_for_build_version(u64 file_owner, u32 comma
     }
 }
 
+/* Secure the output before RM can allocate a new handle. A fixed NVOS32
+ * reply can straddle two pages. Keep GUP and copyout outside the node lock.
+ */
+struct nv_rs_desc_reply {
+    struct page *pages[2];
+    unsigned int count;
+    size_t offset;
+};
+
+static int nv_rs_desc_reply_pin(struct nv_rs_desc_reply *reply, void __user *user, size_t size)
+{
+    unsigned long start = (unsigned long)user;
+    unsigned int count;
+    long got;
+
+    if (!size || size > PAGE_SIZE || !access_ok(user, size))
+        return -EFAULT;
+    reply->offset = offset_in_page(start);
+    count = DIV_ROUND_UP(reply->offset + size, PAGE_SIZE);
+    got = nv_rs_pin_user_pages(start & PAGE_MASK, count, FOLL_WRITE, reply->pages);
+    if (got != count) {
+        if (got > 0)
+            unpin_user_pages(reply->pages, got);
+        return -EFAULT;
+    }
+    reply->count = count;
+    return 0;
+}
+
+static void nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, const u8 *top, size_t size)
+{
+    size_t first = min_t(size_t, size, PAGE_SIZE - reply->offset);
+
+    memcpy_to_page(reply->pages[0], reply->offset, top, first);
+    if (size > first)
+        memcpy_to_page(reply->pages[1], 0, top + first, size - first);
+    unpin_user_pages_dirty_lock(reply->pages, reply->count, true);
+    reply->count = 0;
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -10695,6 +10735,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     struct nv_rs_xfer xfer;
     struct nv_rs_rmapi_write writes[3];
     struct nv_rs_os_desc_pin pp = {0};
+    struct nv_rs_desc_reply desc_reply = {0};
     size_t build_reservation = SIZE_MAX;
     void __user *user;
     u8 top_buf[96];
@@ -10944,8 +10985,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             }
         }
     }
-    if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp))
+    if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp)) {
+        if (request.command == 0x4a) {
+            result = nv_rs_desc_reply_pin(&desc_reply, user, request.size);
+            if (result)
+                goto out;
+        }
         pp.status = nv_rs_rmapi_os_lock_user_pages(pp.address, pp.pages, pp.writable, &pp.token);
+    }
     result = nv_rs_rmapi_hint_for_build_version(file_owner, request.command, top, request.size);
     if (result)
         goto out;
@@ -11065,7 +11112,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
 copy_top:
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
-    if (copy_to_user(user, top, request.size)) {
+    if (desc_reply.count) {
+        nv_rs_desc_reply_copy(&desc_reply, top, request.size);
+    } else if (copy_to_user(user, top, request.size)) {
         result = -EFAULT;
         reply_copied = false;
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
@@ -11078,6 +11127,8 @@ out:
         nv_rs_rmapi_finish_build_version(build_reservation, reply_copied ? build_major : 0);
         mutex_unlock(&nv_rs_rmapi_lock);
     }
+    if (desc_reply.count)
+        unpin_user_pages(desc_reply.pages, desc_reply.count);
     if (pp.token && !pp.taken)
         nv_rs_rmapi_os_unlock_user_pages(pp.token);
     kvfree(nested);
