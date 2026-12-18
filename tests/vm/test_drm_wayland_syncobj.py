@@ -164,6 +164,7 @@ struct nv_rs_semsurf_wait_cb {
     struct nv_rs_gem_object *ctx_gem;
     u64 ctx_gen;
     u64 index;
+    u64 pre_wait_value;
     u64 post_wait_value;
     bool fired;
     bool drop_only;
@@ -225,7 +226,8 @@ static bool schedule_work(struct work_struct *w) {
     return true;
 }
 
-static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
+static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 pre, u64 val) {
+    assert(pre < val);
     (void)ss; (void)idx;
     assert(!in_atomic_ctx);
     mock_signal_calls++;
@@ -240,9 +242,7 @@ static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
     return 0;
 }
 
-static struct {
-    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
-} nv_kms = { .semsurf_signal = mock_semsurf_signal };
+
 """
         cases = r"""
 static struct nv_rs_semsurf_wait_cb *alloc_wcb(struct nv_rs_gem_object *gem,
@@ -303,7 +303,7 @@ int main(void) {
     assert(queued_wq_work == &wcb->signal_work);
     /* Inline -ENOENT path drains pending first, then signals val=1. */
     nv_rs_semsurf_drain_pending(&gem);
-    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 1) == 0);
+    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 1) == 0);
     assert(signaled_log_n == 2 && signaled_log[0] == 5 && signaled_log[1] == 1);
     /* Deferred worker runs later on empty list and drops its worker ref cleanly. */
     nv_rs_semsurf_wait_cb_work(queued_wq_work);
@@ -342,7 +342,7 @@ int main(void) {
     gem.fence_ctx_closing = true;
     mock_signal_calls = 0;
     mock_eagain_budget = 20;
-    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 77) == -EAGAIN);
+    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 77) == -EAGAIN);
     assert(mock_signal_calls == 1);
     mock_eagain_budget = 0;
 
@@ -630,6 +630,7 @@ struct nv_rs_semsurf_wait_cb {
     struct nv_rs_gem_object *ctx_gem;
     u64 ctx_gen;
     u64 index;
+    u64 pre_wait_value;
     u64 post_wait_value;
     bool fired;
     bool drop_only;
@@ -862,7 +863,8 @@ static bool mock_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
     g_waiter_live = false;
     return true;
 }
-static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
+static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 pre, u64 val) {
+    assert(pre < val);
     (void)ss; (void)idx; (void)val;
     g_signal_calls++;
     return g_signal_rc;
@@ -873,12 +875,15 @@ static struct {
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
-    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
-    .semsurf_signal = mock_semsurf_signal,
 };
+static bool cancel_ok = true;
+static bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss) {
+    (void)ss;
+    return cancel_ok;
+}
 """
         cases = r"""
 static void init_semsurf_ctx(struct nv_rs_gem_object *gem, struct nv_rs_kms_semsurf *ss) {
@@ -1145,6 +1150,11 @@ int main(void) {
     assert(foreign.refs == 0 && !g_waiter_live);
     assert(list_empty(&nv_rs_pending_waits) && list_empty(&nv_rs_active_fences));
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
+
+    cancel_ok = false;
+    assert(nv_rs_gem_open_object(&gem.base, &fp) == -EBUSY);
+    assert(gem.fence_ctx_closing && gem.fence_ctx_gen == 1);
+    cancel_ok = true;
 
     /* 11. PRIME reimport after last-handle close reopens both SEMSURF and PRIME fence contexts. */
     assert(nv_rs_gem_open_object(&gem.base, &fp) == 0);
@@ -1443,6 +1453,7 @@ struct nv_rs_semsurf_wait_cb {
     struct nv_rs_gem_object *ctx_gem;
     u64 ctx_gen;
     u64 index;
+    u64 pre_wait_value;
     u64 post_wait_value;
     bool fired;
     bool drop_only;
@@ -1714,7 +1725,8 @@ static bool mock_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
     pthread_mutex_unlock(&g_waiter_lock);
     return was_live;
 }
-static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
+static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 pre, u64 val) {
+    assert(pre < val);
     (void)ss; (void)idx; (void)val;
     assert(!tls_in_callback);
     atomic_fetch_add(&g_signal_calls, 1);
@@ -1726,12 +1738,15 @@ static struct {
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
-    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
-    .semsurf_signal = mock_semsurf_signal,
 };
+static bool cancel_ok = true;
+static bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss) {
+    (void)ss;
+    return cancel_ok;
+}
 """
         cases = r"""
 static void init_ctx(struct nv_rs_gem_object *gem, struct nv_rs_kms_semsurf *ss) {

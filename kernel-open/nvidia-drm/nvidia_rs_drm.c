@@ -939,6 +939,13 @@ static int nv_rs_gem_open_object(struct drm_gem_object *obj,
 	if (nv_gem->fence_ctx_open_handles == 0) {
 		u64 next_gen = nv_gem->fence_ctx_gen + 1;
 
+		if (nv_gem->kind == NV_RS_GEM_FENCE_CTX &&
+		    nv_gem->fence_ctx_closing &&
+		    !nv_rs_kms_semsurf_cancel_advances(nv_gem->semsurf)) {
+			mutex_unlock(&nv_gem->fence_ctx_lifecycle_lock);
+			return -EBUSY;
+		}
+
 		/* Any previous handle generation has completely drained while
 		 * holding fence_ctx_lifecycle_lock. Advance the generation
 		 * before clearing fence_ctx_closing so no stale work/ioctl
@@ -1012,8 +1019,10 @@ static void nv_rs_gem_close_object(struct drm_gem_object *obj,
 	nv_rs_cancel_active_fences(nv_gem);
 	if (nv_rs_fence_wq)
 		flush_workqueue(nv_rs_fence_wq);
-	if (nv_gem->kind == NV_RS_GEM_FENCE_CTX)
+	if (nv_gem->kind == NV_RS_GEM_FENCE_CTX) {
 		nv_rs_semsurf_drop_queued(nv_gem);
+		nv_rs_kms_semsurf_cancel_advances(nv_gem->semsurf);
+	}
 
 	mutex_unlock(&nv_gem->fence_ctx_lifecycle_lock);
 }

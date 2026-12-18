@@ -311,6 +311,7 @@ struct nv_rs_kms_ops {
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 };
 
+bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
 int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
 			      u64 pre, u64 post);
 
