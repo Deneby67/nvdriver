@@ -794,6 +794,7 @@ struct nv_rs_kms_semsurf {
 	u32 rm_sem_mem_handle;
 	u32 rm_max_mem_handle;
 	struct list_head waiters;
+	struct nv_rs_kms_semsurf_waiter *last_advance;
 };
 
 struct nv_rs_modeset_file;
@@ -7235,14 +7236,32 @@ static void kms_semsurf_link_local(struct nv_rs_kms_semsurf *ss,
 	struct list_head *before = &ss->waiters;
 
 	if (w->post) {
-		list_for_each_entry_safe(pos, tmp, &ss->waiters, link) {
-			if (!pos->post || pos->wait_value > w->wait_value) {
-				before = &pos->link;
-				break;
+		struct nv_rs_kms_semsurf_waiter *last = ss->last_advance;
+
+		/* Monotonic submissions append directly, before callbacks. */
+		if (!last || last->wait_value <= w->wait_value) {
+			before = last ? last->link.next : ss->waiters.next;
+			ss->last_advance = w;
+		} else {
+			list_for_each_entry_safe(pos, tmp, &ss->waiters, link) {
+				if (pos->wait_value > w->wait_value) {
+					before = &pos->link;
+					break;
+				}
 			}
 		}
 	}
 	list_add_tail(&w->link, before);
+}
+
+static void kms_semsurf_unlink_local(struct nv_rs_kms_semsurf *ss,
+				     struct nv_rs_kms_semsurf_waiter *w)
+{
+	if (ss->last_advance == w)
+		ss->last_advance = w->link.prev == &ss->waiters ? NULL :
+			container_of(w->link.prev, struct nv_rs_kms_semsurf_waiter, link);
+	w->armed = false;
+	list_del_init(&w->link);
 }
 
 /* Enter with ss->lock held and release it before notifying callbacks. */
@@ -7257,8 +7276,8 @@ static void kms_semsurf_publish_unlock(struct nv_rs_kms_semsurf *ss, u64 index,
 			continue;
 		if (w->post > value)
 			value = w->post;
-		w->armed = false;
-		list_move_tail(&w->link, &ready);
+		kms_semsurf_unlink_local(ss, w);
+		list_add_tail(&w->link, &ready);
 	}
 	ss->values[index] = value;
 	spin_unlock_irqrestore(&ss->lock, flags);
@@ -7449,8 +7468,7 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 				wait_value = w->wait_value;
 				notify_handle = (u64)(uintptr_t)&w->kcb;
 			} else {
-				w->armed = false;
-				list_del_init(&w->link);
+				kms_semsurf_unlink_local(ss, w);
 			}
 			break;
 		}

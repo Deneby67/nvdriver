@@ -31,6 +31,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_destroy(",
                 "static u64 kms_semsurf_read(",
                 "static void kms_semsurf_link_local(",
+                "static void kms_semsurf_unlink_local(",
                 "static void kms_semsurf_publish_unlock(",
                 "static int kms_semsurf_signal(",
                 "static int kms_semsurf_arm(",
@@ -134,6 +135,7 @@ struct nv_rs_kms_semsurf {
     u32 rm_sem_mem_handle;
     u32 rm_max_mem_handle;
     struct list_head waiters;
+    struct nv_rs_kms_semsurf_waiter *last_advance;
 };
 
 static u32 next_ctrl_rc;
@@ -286,12 +288,26 @@ int main(void)
     assert(kms_semsurf_read(local, 1) == 58ULL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 55, 57) == 0);
     assert(kms_semsurf_read(local, 1) == 58ULL);
+    visits = 0;
     for (u64 i = 20000; i; --i)
         assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
+    assert(visits <= 20000);
     visits = 0;
     assert(nv_rs_kms_semsurf_advance(local, 0, 0, 1) == 0);
     assert(visits == 40000); /* once to publish and once to release */
     assert(kms_semsurf_read(local, 0) == 20001);
+    assert(!local->last_advance);
+    visits = 0;
+    for (u64 i = 20002; i <= 40001; ++i)
+        assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
+    assert(visits == 0);
+    assert(kms_semsurf_signal(local, 0, 20002) == 0);
+    assert(kms_semsurf_read(local, 0) == 40002 && !local->last_advance);
+    assert(nv_rs_kms_semsurf_advance(local, 0, 40003, 40004) == 0);
+    assert(nv_rs_kms_semsurf_advance(local, 1, 60, 61) == 0);
+    assert(kms_semsurf_signal(local, 0, 40003) == 0);
+    assert(local->last_advance && local->last_advance->index == 1);
+    assert(nv_rs_kms_semsurf_cancel_advances(local) && !local->last_advance);
     kms_semsurf_destroy(&dev, local);
 
     /* 6. Destroy frees rm_semsurf_handle FIRST before memory handles and leaks 0 allocations. */
