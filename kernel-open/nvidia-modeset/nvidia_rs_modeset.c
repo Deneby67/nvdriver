@@ -3232,7 +3232,9 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->dpy_id = dpy_id;
 		c->physical_index = U32_MAX; /* GET_CONNECTOR may not supply an index. */
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
-		c->possible_heads = ca_possible_heads(dev, dpy_id, connected_mask, head_mask);
+		/* The encoder mask is immutable after registration. Atomic
+		 * validation applies the current firmware-route restrictions. */
+		c->possible_heads = head_mask;
 		c->connected = (connected_mask & dpy_id) ? 1 : 0;
 
 		memset(&tp, 0, sizeof(tp));
@@ -5722,8 +5724,8 @@ try_uncomp_sst:
 					    eff_max_bw, eff_max_lanes, mode,
 					    pclk_hz, req_bps, is_10bpc,
 					    &bw, &tu, &wm, &hb, &vb, &rc)) {
-			pr_warn_once("ca-sst: preflight failed rc=%d\n", rc);
-			return false;
+			pr_warn_once("ca-sst: keeping RM link control after preflight rc=%d\n", rc);
+			goto rm_sst;
 		}
 		if (kms_dp_aux_transfer_gsp(dev, dpy_id, 0x600, &power, 1, false)) {
 			if ((power & 7) == 2 || (power & 7) == 5) {
@@ -5733,9 +5735,11 @@ try_uncomp_sst:
 				usleep_range(1000, 2000);
 			}
 		}
-		if (!kms_enable_dp_manual_mode_gsp(dev))
-			return false;
+		/* Success latches manual mode. On rejection the existing
+		 * DP_CTRL path below still has RM-managed stream programming. */
+		(void)kms_enable_dp_manual_mode_gsp(dev);
 	}
+rm_sst:
 #endif
 	if (prev_dsc_enabled)
 		kms_dp_mark_dsc_cleanup(dev, dpy_id, dpy_id, dpy_id);
@@ -6277,10 +6281,8 @@ static int ca_secondary_tile(void __iomem *bar, u32 head, u32 win)
 	return -EBUSY;
 }
 
-/* A secondary modeset needs an already programmed firmware head. Check
- * this in atomic_check and again under commit_lock before touching hardware.
- * A physically unplugged boot display must not strand the other outputs.
- */
+/* Only the hardware commit requires a running boot head. Atomic
+ * validation checks the proposed state, including simultaneous enables. */
 static int ca_check_route(const struct nv_rs_kms_device *dev, u32 dpy, u32 head)
 {
 	u32 primary = dev->ca_boot_head;
@@ -6299,21 +6301,24 @@ static int ca_check_route(const struct nv_rs_kms_device *dev, u32 dpy, u32 head)
 	return 0;
 }
 
-int nv_rs_kms_check_route(struct nv_rs_kms_device *dev, u32 dpy, u32 head,
-			  u32 *required_heads)
+/* The boot binding is immutable. Sample disconnect state once per
+ * transaction so the allowed heads and dependency cannot disagree. */
+void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
+			  u32 *dpy, u32 *side_mask)
 {
-	int ret;
-
-	*required_heads = 0;
-	mutex_lock(&dev->commit_lock);
-	ret = ca_check_route(dev, dpy, head);
-	if (!ret && ca_multi && dev->ca_boot_dpy && dpy != dev->ca_boot_dpy &&
-	    !kms_dp_is_disconnected(dev, dev->ca_boot_dpy))
-		*required_heads = BIT(dev->ca_boot_head);
-	mutex_unlock(&dev->commit_lock);
-	return ret;
+	*head = 0;
+	*dpy = 0;
+	*side_mask = 0;
+	if (!dev || !ca_multi || !dev->ca_boot_dpy)
+		return;
+	*head = dev->ca_boot_head;
+	if (kms_dp_is_disconnected(dev, dev->ca_boot_dpy))
+		return;
+	*dpy = dev->ca_boot_dpy;
+	*side_mask = ca_possible_heads(dev, 0, *dpy, BIT(dev->num_heads) - 1U) &
+		     ~BIT(*head);
 }
-EXPORT_SYMBOL(nv_rs_kms_check_route);
+EXPORT_SYMBOL(nv_rs_kms_boot_route);
 
 struct ca_boot_state {
 	u32 sor, window, display, cursor;
@@ -7354,8 +7359,11 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (out_crc)
 		*out_crc = 0;
 	hs = &dev->heads[head];
-	if (!dev->disp_bar0 || !dev->hw_channels_ready ||
-	    !hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
+	if (!dev->disp_bar0 || !dev->hw_channels_ready)
+		return -ENODEV;
+	if (nvdisp_core_is_c9_plus(dev))
+		return READ_ONCE(hs->hw_active) ? -EOPNOTSUPP : -ENODEV;
+	if (!hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
 		return -ENODEV;
 	words = kmalloc_array(336u, sizeof(u32), GFP_KERNEL);
 	if (!words)

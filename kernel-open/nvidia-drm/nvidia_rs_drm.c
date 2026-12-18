@@ -3344,9 +3344,75 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 	return drm_atomic_helper_commit(dev, state, nonblock);
 }
 
+/* With the firmware DP connected every active secondary requires the
+ * boot connector on its own active CRTC. Turning all heads off is legal.
+ */
+static bool nv_rs_boot_topology_valid(u32 active, u32 boot, u32 sides,
+				      u32 boot_connector)
+{
+	return !active || (boot_connector == boot && (active & boot) &&
+			   !(active & ~(sides | boot)));
+}
+
+static int nv_rs_drm_atomic_check(struct drm_device *dev,
+				  nv_rs_drm_atomic_state_t *state)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	u32 i, boot, dpy, sides, active = 0, assigned = 0;
+	int ret = drm_atomic_helper_check(dev, state);
+
+	if (ret || !nv_dev->kms_dev)
+		return ret;
+	for (i = 0; i < nv_dev->num_heads; i++) {
+		struct drm_crtc_state *cs =
+			drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[i].base);
+
+		if (cs && drm_atomic_crtc_needs_modeset(cs))
+			break;
+	}
+	if (i == nv_dev->num_heads)
+		return 0;
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (!dpy)
+		return 0;
+
+	/* Inspect unchanged state under its locks without adding extra CRTCs
+	 * to the transaction or generating additional flips. */
+	ret = drm_modeset_lock(&dev->mode_config.connection_mutex, state->acquire_ctx);
+	if (ret)
+		return ret;
+	for (i = 0; i < nv_dev->num_heads; i++) {
+		struct drm_crtc *crtc = &nv_dev->crtcs[i].base;
+		struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+
+		if (!cs) {
+			ret = drm_modeset_lock(&crtc->mutex, state->acquire_ctx);
+			if (ret)
+				return ret;
+			cs = crtc->state;
+		}
+		if (cs && cs->active)
+			active |= BIT(i);
+	}
+	for (i = 0; i < nv_dev->num_connectors; i++) {
+		struct nv_rs_drm_connector *conn = &nv_dev->connectors[i];
+		struct drm_connector_state *cs;
+
+		if (conn->info.dpy_id != dpy)
+			continue;
+		cs = drm_atomic_get_new_connector_state(state, &conn->base);
+		if (!cs)
+			cs = conn->base.state;
+		if (cs && cs->crtc)
+			assigned = BIT(to_nv_crtc(cs->crtc)->head);
+		break;
+	}
+	return nv_rs_boot_topology_valid(active, BIT(boot), sides, assigned) ? 0 : -EINVAL;
+}
+
 static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 	.fb_create     = nv_rs_fb_create,
-	.atomic_check  = drm_atomic_helper_check,
+	.atomic_check  = nv_rs_drm_atomic_check,
 	.atomic_commit = nv_rs_drm_atomic_commit,
 };
 
@@ -3650,7 +3716,6 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 			if (need_validate) {
 				struct nv_rs_kms_mode_timings tm;
 				u32 dpy_id = 0U, conn_type = 0U, sor_index = 0U, ci;
-				u32 required;
 
 				for (ci = 0; ci < nv_dev->num_connectors; ci++) {
 					struct nv_rs_drm_connector *nv_conn =
@@ -3667,17 +3732,6 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 						sor_index = nv_conn->info.sor_index;
 						break;
 					}
-				}
-				if (nv_rs_kms_check_route(nv_dev->kms_dev, dpy_id,
-							  to_nv_crtc(crtc)->head, &required))
-					return -EINVAL;
-				if (required) {
-					struct drm_crtc *primary = &nv_dev->crtcs[__ffs(required)].base;
-					struct drm_crtc_state *next =
-						drm_atomic_get_new_crtc_state(state, primary);
-
-					if (next && !next->active)
-						return -EINVAL;
 				}
 				nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
 				if (nv_kms.validate_mode(nv_dev->kms_dev, dpy_id, conn_type,
@@ -4179,7 +4233,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_device *dev = nv_dev->dev;
 	struct nv_rs_kms_connector_info *conns;
-	u32 i, conn_count = 0;
+	u32 i, conn_count = 0, order, boot, dpy, sides;
 	int ret;
 
 	drm_mode_config_init(dev);
@@ -4204,8 +4258,15 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	if (nv_dev->num_heads == 0 || nv_dev->num_heads > NV_RS_KMS_MAX_HEADS)
 		nv_dev->num_heads = 1;
 
-	for (i = 0; i < nv_dev->num_heads; i++) {
-		u32 crtc_mask = 1U << i;
+	/* The atomic helpers flush CRTCs in DRM index order. Register the
+	 * firmware head first, keeping the hardware arrays indexed by head. */
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (boot >= nv_dev->num_heads)
+		boot = 0;
+	for (order = 0; order < nv_dev->num_heads; order++) {
+		u32 crtc_mask = BIT(order);
+
+		i = !order ? boot : (order <= boot ? order - 1U : order);
 
 		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
 					       crtc_mask, &nv_rs_plane_funcs,
@@ -4282,9 +4343,11 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 				       : DRM_MODE_ENCODER_TMDS;
 
 		nv_conn->info = conns[i];
-		nv_conn->encoder.possible_crtcs = conns[i].possible_heads
-							  ? conns[i].possible_heads
-							  : ((1U << nv_dev->num_heads) - 1U);
+		nv_conn->encoder.possible_crtcs = 0;
+		for (order = 0; order < nv_dev->num_heads; order++)
+			if (!conns[i].possible_heads || (conns[i].possible_heads & BIT(order)))
+				nv_conn->encoder.possible_crtcs |=
+					drm_crtc_mask(&nv_dev->crtcs[order].base);
 		ret = drm_encoder_init(dev, &nv_conn->encoder,
 				       &nv_rs_encoder_funcs, enc_type, NULL);
 		if (ret) {

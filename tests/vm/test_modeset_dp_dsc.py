@@ -1890,7 +1890,9 @@ def extract_function(source: str, signature: str) -> str:
 
 def detach_head_core(source):
     signature = "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"
-    return "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n" + extract_function(source, signature)
+    return ("#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n"
+            + extract_function(source, "static void ca_independent_core_update(")
+            + "\n" + extract_function(source, signature))
 
 
 CLOSE_CHANNEL_FIELDS = r"""
@@ -2075,6 +2077,9 @@ fn main() {{
         mark_fn = extract_function(
             source, "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{"
         )
+        pending_locked = extract_function(
+            source, "static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev)\n{"
+        )
         pending_fn = extract_function(
             source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
         )
@@ -2094,6 +2099,13 @@ fn main() {{
         )
         harness = f"""
 {DISABLE_ORDER_HEADER}
+#define mutex_lock(m) ((void)0)
+#define mutex_unlock(m) ((void)0)
+{pending_locked}
+{extract_function(source, "static bool kms_dp_is_disconnected(")}
+{extract_function(source, "static bool kms_dp_has_pending_power_off(")}
+{extract_function(source, "static void kms_dp_set_pending_power_off(")}
+{extract_function(source, "static void kms_dp_clear_pending_power_off(")}
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
@@ -3638,6 +3650,8 @@ struct nv_rs_kms_head_state {{
 }};
 struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
+    bool dp_manual_enabled;
+    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
@@ -3747,6 +3761,12 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
     return true;
 }}
 
+#define BIT(n) (1U << (n))
+#define msleep(ms) ((void)(ms))
+static bool ca_multi, ca_rgb8;
+static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *dev, u32 id) {{
+    return (dev->dsc_disconnected_mask & id) != 0;
+}}
 {mark_fn}
 {pending_fn}
 {cancel_pwr_fn}
@@ -3756,6 +3776,13 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
 {rollback_fn}
 {quiesce_enable_fn}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
+{extract_function(source, "static bool ca_dp_route_matches(")}
+{extract_function(source, "static u32 ca_possible_heads(")}
+{extract_function(source, "static int ca_check_route(")}
+{extract_function(source, "static bool ca_use_rgb8(")}
+{extract_function(source, "static int ca_secondary_tile(")}
+{extract_block(source, "struct ca_boot_state {", "};")}
+{extract_function(source, "static void ca_restore_boot(")}
 {commit_fn}
 
 int main(void) {{
@@ -4089,6 +4116,7 @@ int main(void) {{
             extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
+            extract_function(source, "static bool ca_use_rgb8("),
             extract_function(source, "static int kms_validate_mode_locked("),
         ]
         funcs_code = "\n\n".join(funcs)
@@ -4123,7 +4151,10 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
+#define NV_RS_KMS_CONN_HDMI 2U
+static bool ca_rgb8, ca_multi;
 struct nv_rs_kms_device {{
+    u32 ca_boot_dpy;
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     struct {{ u32 core_channel_class, max_sors; }} caps;

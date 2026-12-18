@@ -311,8 +311,8 @@ struct nv_rs_kms_ops {
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 };
 
-int nv_rs_kms_check_route(struct nv_rs_kms_device *dev, u32 dpy, u32 head,
-			  u32 *required_heads);
+void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
+			  u32 *dpy, u32 *side_mask);
 
 #define NV_RS_KMS_ABI_VERSION      2U
 

@@ -21,6 +21,8 @@ class RouteTests(unittest.TestCase):
             'bool ca_dp_route_matches', 'void ca_capture_boot_route',
             'u32 ca_possible_heads', 'bool ca_can_switch_sst', 'bool ca_use_rgb8', 'int ca_secondary_tile',
             'int ca_check_route'))
+        drm = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text()
+        functions += "\n" + helper(drm, "bool nv_rs_boot_topology_valid")
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'test'
             subprocess.run([os.getenv('CC', 'cc'), '-std=gnu11', '-Wall', '-Werror',
@@ -84,6 +86,11 @@ int main(void)
             assert(ca_check_route(&d, id, head) == 0);
             unsigned mask = ca_possible_heads(&d, BIT(24), id, 15);
             unsigned side = __builtin_ctz(mask);
+            assert(nv_rs_boot_topology_valid(BIT(head) | BIT(side), BIT(head), mask, BIT(head)));
+            assert(!nv_rs_boot_topology_valid(BIT(side), BIT(head), mask, 0));
+            assert(!nv_rs_boot_topology_valid(BIT(head), BIT(head), mask, BIT(side)));
+            assert(!nv_rs_boot_topology_valid(15, BIT(head), mask, BIT(head)));
+            assert(nv_rs_boot_topology_valid(0, BIT(head), mask, 0));
             assert(ca_check_route(&d, BIT(24), side) == -EINVAL);
             assert(ca_check_route(&d, id, side) == -EINVAL);
             d.heads[head].hw_active = true;
