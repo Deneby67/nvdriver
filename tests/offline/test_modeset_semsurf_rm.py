@@ -62,6 +62,7 @@ typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
 #define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
 #define NV_SEMSURF_CMD_SET_VALUE         0x00da0004U
 #define NV_SEMSURF_CMD_UNREGISTER_WAITER 0x00da0005U
+#define NV_ERR_NO_MEMORY 0x51U
 #define NV_ERR_BUSY_RETRY                0x00000003U
 #define NV_RM_STATUS_ALREADY_SIGNALLED   0x0000007bU
 
@@ -73,9 +74,6 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 }
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
-}
-static inline void list_move_tail(struct list_head *e, struct list_head *h) {
-    list_del_init(e); list_add_tail(e, h);
 }
 static inline void list_splice_init(struct list_head *l, struct list_head *h) {
     if (l->next == l) return;
@@ -139,6 +137,8 @@ struct nv_rs_kms_semsurf {
 };
 
 static u32 next_ctrl_rc;
+static unsigned claimed_writes, retry_sleeps;
+static void usleep_range(unsigned lo, unsigned hi) { assert(lo && hi >= lo); retry_sleeps++; }
 static int next_read_rc;
 static u64 rm_slots[8];
 static u32 last_ctrl_cmd, last_ctrl_size;
@@ -155,6 +155,10 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     memcpy(last_ctrl_words, params, size <= sizeof(last_ctrl_words) ? size : sizeof(last_ctrl_words));
     if (cmd == NV_SEMSURF_CMD_SET_VALUE && next_ctrl_rc == 0U && last_ctrl_words[0] < 8ULL)
         rm_slots[last_ctrl_words[0]] = last_ctrl_words[1];
+    if (cmd == NV_SEMSURF_CMD_UNREGISTER_WAITER && claimed_writes) {
+        claimed_writes--;
+        return NV_ERR_BUSY_RETRY;
+    }
     return next_ctrl_rc;
 }
 
@@ -256,13 +260,27 @@ int main(void)
     assert(last_ctrl_words[0] == 2 && last_ctrl_words[1] == 101);
     assert(last_ctrl_words[2] == 102 && last_ctrl_words[3] != 0);
     u64 cookie = last_ctrl_words[3];
-    next_ctrl_rc = NV_ERR_BUSY_RETRY;
+    next_ctrl_rc = 0x51;
     assert(!nv_rs_kms_semsurf_cancel_advances(ss));
+    claimed_writes = 2;
     next_ctrl_rc = 0;
     assert(nv_rs_kms_semsurf_cancel_advances(ss));
     assert(last_ctrl_cmd == NV_SEMSURF_CMD_UNREGISTER_WAITER);
     assert(last_ctrl_words[0] == 2 && last_ctrl_words[1] == 101);
     assert(last_ctrl_words[2] == cookie);
+    assert(!claimed_writes && retry_sleeps == 2);
+
+    /* A completed write may still have a callback in flight. */
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == 0);
+    kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
+    claimed_writes = 1;
+    next_ctrl_rc = 0x57U;
+    assert(nv_rs_kms_semsurf_cancel_advances(ss));
+    assert(!claimed_writes && retry_sleeps == 3);
+    kcb->func(kcb->arg, NULL, 0, 0, 0);
+    assert(ss->waiters.next == &ss->waiters);
+    next_ctrl_rc = NV_ERR_NO_MEMORY;
+    assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == -ENOMEM);
     next_ctrl_rc = NV_RM_STATUS_ALREADY_SIGNALLED;
     assert(nv_rs_kms_semsurf_advance(ss, 2, 101, 102) == 0);
     next_ctrl_rc = 0;

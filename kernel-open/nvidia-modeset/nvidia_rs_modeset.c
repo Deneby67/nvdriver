@@ -463,6 +463,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_DP_ERR_ENABLE_FEC              (1U << 7)
 #define NV0073_DP_AUXCH_CMD_NATIVE_WRITE      0x08U
 #define NV0073_DP_AUXCH_CMD_NATIVE_READ       0x09U
+#define NV_ERR_NO_MEMORY                      0x00000051U
 #define NV_ERR_BUSY_RETRY                     0x00000003U
 #define NV_ERR_TIMEOUT                        0x00000065U
 #define NV_ERR_TIMEOUT_RETRY                  0x00000066U
@@ -7397,6 +7398,8 @@ static int kms_semsurf_arm(struct nv_rs_kms_semsurf *ss,
 
 		if (st == NV_RM_STATUS_ALREADY_SIGNALLED)
 			return 1;
+		if (post && st == NV_ERR_NO_MEMORY)
+			return -ENOMEM;
 		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
 		return -EIO;
@@ -7485,10 +7488,19 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 
 	{
 		u64 params[3] = { index, wait_value, notify_handle };
-		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-					NV_SEMSURF_CMD_UNREGISTER_WAITER,
-					params, sizeof(params));
+		u32 st;
 		bool canceled = false;
+
+		/* Keep the lookup ref across a claimed write. A rolled-back write
+		 * can then be removed, without waiting for a future KCB. */
+		for (;;) {
+			st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+					    NV_SEMSURF_CMD_UNREGISTER_WAITER,
+					    params, sizeof(params));
+			if (!matched->post || st != NV_ERR_BUSY_RETRY)
+				break;
+			usleep_range(50, 100);
+		}
 
 		if (st == 0U) {
 			spin_lock_irqsave(&ss->lock, flags);
@@ -7500,6 +7512,11 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 			spin_unlock_irqrestore(&ss->lock, flags);
 			if (canceled)
 				kms_semsurf_waiter_put(matched); /* Drop RM/list ref. */
+		} else if (matched->post && st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
+			/* The write is retired. RM still owns the callback reference. */
+			spin_lock_irqsave(&ss->lock, flags);
+			matched->post = 0;
+			spin_unlock_irqrestore(&ss->lock, flags);
 		}
 		kms_semsurf_waiter_put(matched); /* Drop temporary lookup ref. */
 		return canceled;
@@ -7510,7 +7527,7 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
-	unsigned long flags, id;
+	unsigned long flags, id, failed = 0;
 
 	while (ss) {
 		id = 0;
@@ -7524,9 +7541,11 @@ bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss)
 		spin_unlock_irqrestore(&ss->lock, flags);
 		if (!id)
 			break;
+		if (id == failed)
+			return false;
 		if (!kms_semsurf_cancel_waiter(ss,
 				(struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id))
-			return false;
+			failed = id;
 	}
 	return true;
 }

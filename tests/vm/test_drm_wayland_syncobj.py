@@ -293,6 +293,20 @@ int main(void) {
     assert(list_empty(&gem.fence_signal_list));
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
 
+    /* A deferred registration keeps its original work and list references
+     * across allocation pressure, then publishes exactly once. */
+    wcb = alloc_wcb(&gem, &ss, &fence, 100);
+    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
+    mock_signal_rc = -ENOMEM;
+    queued_wq_work = NULL;
+    nv_rs_semsurf_wait_cb_work(&wcb->signal_work);
+    assert(!list_empty(&gem.fence_signal_list) && queued_wq_work == &wcb->signal_work);
+    assert(wcb->refs.refs == 2 && !atomic_read(&gem.fence_signal_err));
+    mock_signal_rc = 0;
+    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(signaled_log_n == 2 && signaled_log[1] == 100);
+    assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
+
     /* 3. Strict FIFO ordering: queued callback (val=5) drains BEFORE inline wait (val=1). */
     signaled_log_n = 0;
     queued_wq_work = NULL;
@@ -956,7 +970,10 @@ int main(void) {
     /* 4. Error & already-signaled paths of SEMSURF_FENCE_WAIT all balance mod_refs == 0. */
     init_semsurf_ctx(&gem, &ss);
     init_foreign_fence(&foreign, true); /* -ENOENT inline path */
+    gem.fence_signal_err = -EIO; /* An older failure must not reject this accepted advance. */
     assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == 0);
+    assert(gem.fence_signal_err == -EIO);
+    gem.fence_signal_err = 0;
     dma_fence_put(&foreign);
     assert(foreign.refs == 0 && gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
@@ -2063,7 +2080,9 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
-                extract_function(source, "static void kms_release_entry_rm_handles("),
+                extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static void kms_release_sysmem_pages("),
+                extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2071,6 +2090,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
             ]
         )
         harness = r"""
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -2085,6 +2105,9 @@ typedef uint64_t u64;
 #define PAGE_SHIFT 12
 #define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1ULL) & ~(PAGE_SIZE - 1ULL))
 #define GFP_KERNEL 0
+#define DMA_TO_DEVICE 1
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 #define EINVAL 22
 #define ENOMEM 12
 #define ENODEV 19
@@ -2193,6 +2216,8 @@ struct nv_rs_kms_mem_entry {
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
     bool exported;
+    void *sysmem_dma_sgt;
+    void *sysmem_dma_dev;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
@@ -2200,6 +2225,8 @@ struct nv_rs_kms_device {
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    struct list_head retained_mem_list;
+    int retained_mem_lock;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
@@ -2272,6 +2299,12 @@ static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old) {
     }
     return rm_free_status_rc;
 }
+/* This fixture imports VRAM only; DMA teardown must remain unreachable. */
+static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
+    (void)dev; (void)sgt; (void)direction; (void)attrs; assert(false);
+}
+static void sg_free_table(void *sgt) { (void)sgt; assert(false); }
+static void put_device(void *dev) { (void)dev; assert(false); }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
@@ -2293,6 +2326,7 @@ int run_tests(void) {
     dev.win_ready[1] = true;
     dev.caps.window_channel_class = 0xc67eU;
     INIT_LIST_HEAD(&dev.mem_list);
+    INIT_LIST_HEAD(&dev.retained_mem_list);
 
     /* (a) Import 320 VRAM buffers -> 0 ContextDMA allocations, 0 channel binds */
     for (i = 0; i < 320; i++) {

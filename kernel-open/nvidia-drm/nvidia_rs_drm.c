@@ -1662,7 +1662,23 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 			rc = nv_rs_semsurf_signal_retry(ctx_gem, wcb->semsurf, wcb->index,
 							wcb->pre_wait_value,
 							wcb->post_wait_value);
-			if (rc < 0) {
+			if (rc == -ENOMEM || rc == -EAGAIN) {
+				/* Keep the list ref until registration succeeds or last
+				 * close drains it. Yield the worker between attempts. */
+				if (rc == -ENOMEM)
+					usleep_range(1000, 2000);
+				spin_lock_irqsave(&ctx_gem->fence_signal_lock, flags);
+				if (!ctx_gem->fence_ctx_closing && !nv_rs_drm_exiting &&
+				    ctx_gem->fence_ctx_gen == wcb->ctx_gen && nv_rs_fence_wq) {
+					list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
+					refcount_inc(&wcb->refs);
+					if (!queue_work(nv_rs_fence_wq, &wcb->signal_work))
+						refcount_dec(&wcb->refs);
+					spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+					return;
+				}
+				spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+			} else if (rc < 0) {
 				pr_err_ratelimited("nvidia_rs_drm: deferred semsurf_signal failed (rc=%d, index=%llu, val=%llu)\n",
 						   rc, wcb->index, wcb->post_wait_value);
 				atomic_cmpxchg(&ctx_gem->fence_signal_err, 0, rc);
@@ -2729,8 +2745,6 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	drm_gem_object_get(ctx_obj);
 	ret = dma_fence_add_callback(in_fence, &wcb->cb, nv_rs_semsurf_wait_cb_fn);
 	if (ret == -ENOENT) {
-		int sig_err;
-
 		/* Input fence is already signaled; flush any older queued
 		 * signals for this context first so inline completion stays ordered. */
 		mutex_lock(&ctx_gem->fence_signal_mutex);
@@ -2743,9 +2757,6 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 			ret = nv_rs_semsurf_signal_retry(ctx_gem, ctx_gem->semsurf,
 							 ctx_gem->fence_sem_index,
 							 p->pre_wait_value, p->post_wait_value);
-			sig_err = atomic_xchg(&ctx_gem->fence_signal_err, 0);
-			if (ret == 0 && sig_err < 0)
-				ret = sig_err;
 		}
 		mutex_unlock(&ctx_gem->fence_signal_mutex);
 		nv_rs_semsurf_put_wcb(wcb); /* Drop unused callback ref. */
