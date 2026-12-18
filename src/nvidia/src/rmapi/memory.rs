@@ -7343,9 +7343,9 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             // As for System, evict cached lines before the DMA mapping
             // disappears and the pinned pages can be reused.
             if gpu_cacheable && !os.flush_user_page_cache(object.gpu) {
-                // The OS still owns the DMA registration and pin. Quarantine
-                // them on device loss or timeout instead of recycling pages
-                // that the GPU may still write back.
+                // Detach the allocation and its DMA maps from both removal
+                // drains. Even unmapping a bounce buffer could copy stale data.
+                os.abandon_pages(object.gpu, pages);
                 return;
             }
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
@@ -7633,10 +7633,10 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
     Ok(flags & !(3 << 15) | 1 << 15)
 }
 
-/// Only the owner has a writeback obligation at final release. Volatile
-/// user-page mappings may still use another GPU's IOMMU.
-pub fn user_page_mapping_allowed(owner: u32, target: u32, volatile: bool) -> bool {
-    volatile || owner == target
+/// Only the allocation GPU can confirm writeback on release. Neither
+/// ForceCached nor an unidentified VA space may add a new cache owner.
+pub fn user_page_cache_allowed(owner: u32, target: u32, gpu_cacheable: bool) -> bool {
+    gpu_cacheable && owner != 0 && owner == target
 }
 
 /// Tests whether the object belongs to the GPU. Video memory is local to its GPU.

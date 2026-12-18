@@ -4767,7 +4767,13 @@ fn map_dma_ga10x(
             else {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
-            if !nv_rs_core::rmapi::memory::user_page_mapping_allowed(mem.gpu, g.gpu_id, volatile) {
+            if !volatile
+                && !nv_rs_core::rmapi::memory::user_page_cache_allowed(
+                    mem.gpu,
+                    g.gpu_id,
+                    gpu_cacheable,
+                )
+            {
                 return Err((ST_NOT_SUPPORTED, 0, true));
             }
             let kind = gpu_pte_kind(g, kind);

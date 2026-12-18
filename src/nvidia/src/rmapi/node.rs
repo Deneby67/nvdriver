@@ -8615,8 +8615,11 @@ mod version_negotiation_tests {
                 memory::resolve_mapping_pte_attrs(true, flags, 0, true, gpu_cacheable, 0, 0)
                     .unwrap();
             assert_eq!(attrs.2, volatile);
-            assert!(memory::user_page_mapping_allowed(1, 1, attrs.2));
-            assert_eq!(memory::user_page_mapping_allowed(1, 2, attrs.2), volatile);
+            assert!(attrs.2 || memory::user_page_cache_allowed(1, 1, gpu_cacheable));
+            assert_eq!(
+                attrs.2 || memory::user_page_cache_allowed(1, 2, gpu_cacheable),
+                volatile
+            );
         }
     }
 

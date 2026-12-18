@@ -267,6 +267,9 @@ impl OsMemory for Recorder {
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
+    fn abandon_pages(&mut self, gpu: u32, pages: OsToken) {
+        self.events.push(format!("os abandon {gpu:x} {pages:x}"));
+    }
     fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
         self.flush_gpu_cache(gpu);
         !self.fail_writeback
@@ -311,7 +314,7 @@ fn imported_pages_release_respects_gpu_cacheability() {
             };
             release(&object, &mut failed);
             assert_eq!(failed.flushes, 1);
-            assert!(failed.events.is_empty());
+            assert_eq!(failed.events, ["os abandon 0 3"]);
         }
     }
 }

@@ -1246,6 +1246,15 @@ pub(crate) struct ExternalMemory {
     pub pte_kind: u8,
     pub device_read_only: bool,
     pub gpu_cacheable: bool,
+    user_pages: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl ExternalMemory {
+    pub(crate) fn allows_cache_on(&self, target: u32) -> bool {
+        !self.user_pages
+            || nv_rs_core::rmapi::memory::user_page_cache_allowed(self.gpu, target, self.gpu_cacheable)
+    }
 }
 
 /// Cross-node lookup of a `0x3e` sysmem, `0x40` video, or `0x71` OS-descriptor memory object
@@ -1277,6 +1286,7 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
             pte_kind,
             device_read_only: obj.device_read_only || read_only,
             gpu_cacheable,
+            user_pages: matches!(obj.backing, Backing::UserPages { .. }),
         })
     }
 }

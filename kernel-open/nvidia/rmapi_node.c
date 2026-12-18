@@ -13941,6 +13941,7 @@ void nv_rs_rmapi_node_exit(void)
     if (status) {
         pr_err("nvidia_rs: RMAPI allocation drain skipped, engine retirement or page writeback unconfirmed (%d)\n",
                status);
+        nv_rs_rmapi_trim_page_pools_impl(0, true);
         return;
     }
     /* Every file is released by now, and with it every client and its memory objects: the
