@@ -3888,6 +3888,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .alloc(&pinned, &mut req, true, &mut block, &mut bound);
                 if st != status::OK {
                     os.unlock_user_pages(token, range.pages, range.writable);
+                } else {
+                    pin.created_id = self.classes.memory.object_id(h_root, req.new).unwrap_or(0);
                 }
                 set_word(top, 0x28, req.new);
                 st
@@ -5785,6 +5787,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 status::OK
             }
             _ => status::OK,
+        }
+    }
+
+    /// Copyout happens outside the node lock. A concurrent free and reuse
+    /// of the same handle must not let rollback remove a replacement.
+    pub fn rollback_os_desc(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+        created_id: u64,
+    ) {
+        if created_id != 0 && self.classes.memory.object_id(client, handle) == Some(created_id) {
+            self.free_native_subtree(os, engine, client, handle);
         }
     }
 
@@ -8457,6 +8474,7 @@ mod version_negotiation_tests {
             status: 0,
             token: DESCRIPTOR_TOKEN,
             taken: false,
+            created_id: 0,
         }
     }
 
@@ -8691,6 +8709,20 @@ mod version_negotiation_tests {
             assert!(slot.taken);
             assert_eq!(word(&top, 0x14) != 0, fail);
             assert_eq!(os.unlocked_len, usize::from(fail));
+            assert_eq!(slot.created_id == 0, fail);
+            if !fail {
+                let client = word(&top, 0);
+                let handle = word(&top, 0x28);
+                node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id + 1);
+                assert!(node.classes.memory.find(client, handle).is_some());
+                assert_eq!(os.unlocked_len, 0);
+                for _ in 0..2 {
+                    node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id);
+                }
+                assert!(node.classes.memory.find(client, handle).is_none());
+                assert!(node.server.resource_meta(client, handle).is_none());
+                assert_eq!(os.unlocked_len, 1);
+            }
         }
     }
 
@@ -8722,13 +8754,14 @@ mod version_negotiation_tests {
     #[test]
     fn pre_pin_layout_matches_ioctl_slot() {
         use core::mem::{offset_of, size_of};
-        assert_eq!(size_of::<OsDescPin>(), 32);
+        assert_eq!(size_of::<OsDescPin>(), 40);
         assert_eq!(offset_of!(OsDescPin, address), 0);
         assert_eq!(offset_of!(OsDescPin, pages), 8);
         assert_eq!(offset_of!(OsDescPin, token), 16);
         assert_eq!(offset_of!(OsDescPin, status), 24);
         assert_eq!(offset_of!(OsDescPin, writable), 28);
         assert_eq!(offset_of!(OsDescPin, taken), 29);
+        assert_eq!(offset_of!(OsDescPin, created_id), 32);
     }
 
     #[test]

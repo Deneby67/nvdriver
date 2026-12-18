@@ -75,12 +75,20 @@ static void unpin_user_pages(struct page **pages, unsigned count)
     assert(pages[0] && pins >= count);
     pins -= count;
 }
-static void unpin_user_pages_dirty_lock(struct page **pages, unsigned count, bool dirty)
+static bool discard;
+static long copy_to_user_nofault(void *user, const void *src, size_t n)
 {
-    dirty_count += dirty;
-    unpin_user_pages(pages, count);
+    size_t offset = (unsigned long)user & ~PAGE_MASK;
+    size_t first = min_t(size_t, n, PAGE_SIZE - offset);
+    assert(lock_depth == 1);
+    if (discard)
+        return -EFAULT;
+    memcpy(mem[0].data + offset, src, first);
+    if (n > first)
+        memcpy(mem[1].data, (const u8 *)src + first, n - first);
+    dirty_count++;
+    return 0;
 }
-#define memcpy_to_page(p, off, src, n) (assert(lock_depth == 1), memcpy((p)->data + (off), src, n))
 HELPERS
 int main(void)
 {
@@ -103,6 +111,11 @@ int main(void)
     assert(!memcmp(mem[0].data, block, sizeof(block)) && !pins && !out.count);
     assert(dirty_count == 2);
     memset(mem, 0, sizeof(mem));
+    assert(!nv_rs_desc_reply_pin(&out, cross, sizeof(block)));
+    discard = true;
+    assert(!nv_rs_desc_reply_copy(&out, cross, block, sizeof(block)));
+    assert(!lock_depth && !pins && !out.count && dirty_count == 2);
+    discard = false;
     for (int fault = -2; fault < 2; fault++) {
         available = 2;
         remap = -1;

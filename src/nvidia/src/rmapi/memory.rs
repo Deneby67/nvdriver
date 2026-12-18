@@ -2124,17 +2124,20 @@ pub struct OsDescPin {
     pub status: u32,
     pub writable: bool,
     pub taken: bool,
+    /// Unique instance of the completed NVOS32 allocation, for failed copyout.
+    pub created_id: u64,
 }
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<OsDescPin>() == 32);
+    assert!(size_of::<OsDescPin>() == 40);
     assert!(offset_of!(OsDescPin, address) == 0);
     assert!(offset_of!(OsDescPin, pages) == 8);
     assert!(offset_of!(OsDescPin, token) == 16);
     assert!(offset_of!(OsDescPin, status) == 24);
     assert!(offset_of!(OsDescPin, writable) == 28);
     assert!(offset_of!(OsDescPin, taken) == 29);
+    assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.

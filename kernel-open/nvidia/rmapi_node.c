@@ -106,7 +106,9 @@ struct nv_rs_os_desc_pin {
     u32 status;
     bool writable;
     bool taken;
+    u64 created_id;
 };
+extern void nv_rs_rmapi_rollback_os_desc(void *node, u32 client, u32 handle, u64 created_id);
 extern size_t nv_rs_rmapi_state_size(void);
 extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
@@ -10723,7 +10725,6 @@ static bool nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, void __user *u
                                   const u8 *top, size_t size)
 {
     struct page *mapped[2];
-    size_t first = min_t(size_t, size, PAGE_SIZE - reply->offset);
     long got;
     bool same;
 
@@ -10733,15 +10734,14 @@ static bool nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, void __user *u
     got = nv_rs_pin_user_pages((unsigned long)user & PAGE_MASK, reply->count, FOLL_WRITE, mapped);
     same = got == reply->count && mapped[0] == reply->pages[0] &&
            (got == 1 || mapped[1] == reply->pages[1]);
-    if (same) {
-        memcpy_to_page(reply->pages[0], reply->offset, top, first);
-        if (size > first)
-            memcpy_to_page(reply->pages[1], 0, top + first, size - first);
-    }
+    /* MADV_DONTNEED may discard a PTE under the shared mmap lock.
+     * Write through the VA without faulting a missing page back in. */
+    if (same && copy_to_user_nofault(user, top, size))
+        same = false;
     mmap_read_unlock(current->mm);
     if (got > 0)
         unpin_user_pages(mapped, got);
-    unpin_user_pages_dirty_lock(reply->pages, reply->count, same);
+    unpin_user_pages(reply->pages, reply->count);
     reply->count = 0;
     return same;
 }
@@ -10771,13 +10771,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u32 gpu_access;
     int result, step = 0;
 
-    BUILD_BUG_ON(sizeof(struct nv_rs_os_desc_pin) != 32);
+    BUILD_BUG_ON(sizeof(struct nv_rs_os_desc_pin) != 40);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, address) != 0);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, pages) != 8);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, token) != 16);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, status) != 24);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, writable) != 28);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, taken) != 29);
+    BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, created_id) != 32);
 
     result = nv_rs_plan(command, argument, NULL, &request);
     if (result == 1) {
@@ -11134,6 +11135,12 @@ copy_top:
                            copy_to_user(user, top, request.size)) {
         result = -EFAULT;
         reply_copied = false;
+        if (pp.created_id) {
+            nv_rs_rmapi_lock_acquire();
+            nv_rs_rmapi_rollback_os_desc(nv_rs_rmapi_state, *(u32 *)top,
+                                         *(u32 *)(top + 0x28), pp.created_id);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        }
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
     } else {
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, true);
