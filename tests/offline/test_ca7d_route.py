@@ -18,9 +18,14 @@ class RouteTests(unittest.TestCase):
     def test_boot_route(self):
         text = SOURCE.read_text()
         functions = '\n'.join(helper(text, sig) for sig in (
-            'bool ca_dp_route_matches', 'void ca_capture_boot_route',
-            'u32 ca_possible_heads', 'bool ca_can_switch_sst', 'bool ca_use_rgb8', 'int ca_secondary_tile',
-            'int ca_check_route'))
+            'bool ca_dp_route_matches',
+            'void ca_capture_boot_route',
+            'u32 ca_possible_heads',
+            'bool ca_can_switch_sst',
+            'bool ca_use_rgb8',
+            'int ca_secondary_tile',
+            'int ca_check_route',
+        ))
         drm = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text()
         functions += "\n" + helper(drm, "bool nv_rs_boot_topology_valid")
         with tempfile.TemporaryDirectory() as tmp:
