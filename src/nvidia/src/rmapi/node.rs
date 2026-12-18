@@ -8311,7 +8311,7 @@ mod version_negotiation_tests {
 
     #[derive(Default)]
     struct TrackOs {
-        user_cache: bool,
+        deny_user_cache: bool,
         pin_calls: usize,
         io_lookups: usize,
         export_fd: i32,
@@ -8321,7 +8321,7 @@ mod version_negotiation_tests {
     }
     impl OsMemory for TrackOs {
         fn supports_user_page_cache(&self, _: u32) -> bool {
-            self.user_cache
+            !self.deny_user_cache
         }
         fn alloc_pages(
             &mut self,
@@ -8561,7 +8561,10 @@ mod version_negotiation_tests {
         let flags = word(&top, 16) | 0x4_0000;
         set_word(&mut top, 16, flags);
         let mut rejected = top;
-        let mut unsupported = TrackOs::default();
+        let mut unsupported = TrackOs {
+            deny_user_cache: true,
+            ..TrackOs::default()
+        };
         assert_eq!(
             node.execute_full_with_file_owner(
                 &mut unsupported,
@@ -8584,10 +8587,7 @@ mod version_negotiation_tests {
         let mut slot = pre_pin();
         assert_eq!(
             node.execute_full_with_file_owner(
-                &mut TrackOs {
-                    user_cache: true,
-                    ..TrackOs::default()
-                },
+                &mut TrackOs::default(),
                 &mut NoEngine,
                 &call,
                 call.caller.owner,
