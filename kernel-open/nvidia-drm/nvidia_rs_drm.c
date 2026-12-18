@@ -509,6 +509,7 @@ struct nv_rs_semsurf_wait_cb {
 	u64 post_wait_value;
 	bool fired;
 	bool drop_only;
+	unsigned int retry_us;
 };
 
 struct nv_rs_drm_fb {
@@ -1664,12 +1665,14 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 							wcb->post_wait_value);
 			if (rc == -ENOMEM || rc == -EAGAIN) {
 				/* Keep the list ref until registration succeeds or last
-				 * close drains it. Yield the worker between attempts. */
-				if (rc == -ENOMEM)
-					usleep_range(1000, 2000);
+				 * close drains it. Back off outside the signal mutex. */
+				unsigned int delay = READ_ONCE(wcb->retry_us);
+
 				spin_lock_irqsave(&ctx_gem->fence_signal_lock, flags);
 				if (!ctx_gem->fence_ctx_closing && !nv_rs_drm_exiting &&
 				    ctx_gem->fence_ctx_gen == wcb->ctx_gen && nv_rs_fence_wq) {
+					if (delay < 16000)
+						WRITE_ONCE(wcb->retry_us, delay ? delay * 2 : 1000);
 					list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
 					refcount_inc(&wcb->refs);
 					if (!queue_work(nv_rs_fence_wq, &wcb->signal_work))
@@ -1693,7 +1696,10 @@ static void nv_rs_semsurf_wait_cb_work(struct work_struct *work)
 	struct nv_rs_semsurf_wait_cb *wcb =
 		container_of(work, struct nv_rs_semsurf_wait_cb, signal_work);
 	struct nv_rs_gem_object *ctx_gem = wcb->ctx_gem;
+	unsigned int delay = READ_ONCE(wcb->retry_us);
 
+	if (delay && !READ_ONCE(ctx_gem->fence_ctx_closing))
+		usleep_range(delay, delay + 500);
 	mutex_lock(&ctx_gem->fence_signal_mutex);
 	nv_rs_semsurf_drain_pending(ctx_gem);
 	mutex_unlock(&ctx_gem->fence_signal_mutex);

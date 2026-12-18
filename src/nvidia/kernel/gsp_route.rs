@@ -9808,7 +9808,7 @@ fn raise_fast_semsurf_value(
         return Err(ST_INVALID_STATE);
     }
     // Atomically raise 64-bit `maxSubmitted` first so concurrent writers never move it backwards.
-    let _ = atomic_raise_u64(
+    let max_raised = atomic_raise_u64(
         rec.gpu,
         max_pages,
         off + FAST_SEMSURF_MAX_SUBMITTED_OFF,
@@ -9829,7 +9829,8 @@ fn raise_fast_semsurf_value(
         }
         let cur = (max_sub & 0xffff_ffff_0000_0000) | sem32;
         if cur >= target {
-            return Ok(false);
+            // The high word alone can advance the reconstructed value.
+            return Ok(max_raised);
         }
         match os.cmpxchg_u32(rec.gpu, rec.sem_pages, off, sem32 as u32, target as u32) {
             Ok(prev) if prev == sem32 as u32 => return Ok(true),
@@ -15557,6 +15558,25 @@ mod tests {
             u32::from_le_bytes(os.mem[off1..off1 + 4].try_into().unwrap()),
             20
         );
+
+        // A whole 32-bit epoch changes only maxSubmitted. The ready
+        // advance must still wake the waiter at the lower threshold.
+        let hits = HITS.load(Ordering::Acquire);
+        let mut wrap = [0u8; 32];
+        wrap[..8].copy_from_slice(&2u64.to_le_bytes());
+        wrap[8..16].copy_from_slice(&1u64.to_le_bytes());
+        wrap[24..].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(entry32.client, entry32.handle, 0x00da_0003, &mut wrap, true, &mut os),
+            Some(0)
+        );
+        wrap[8..].fill(0);
+        wrap[16..24].copy_from_slice(&(1u64 << 32).to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(entry32.client, entry32.handle, 0x00da_0003, &mut wrap, true, &mut os),
+            Some(0)
+        );
+        assert_eq!(HITS.load(Ordering::Acquire), hits + 1);
 
         // 3. NOT_SUPPORTED on cmpxchg falls back to RM (None) on REGISTER_WAITER immediate-hit
         //    and 32-bit SET_VALUE without corrupting semaphore values.

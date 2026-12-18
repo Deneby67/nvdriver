@@ -168,6 +168,7 @@ struct nv_rs_semsurf_wait_cb {
     u64 post_wait_value;
     bool fired;
     bool drop_only;
+    unsigned int retry_us;
 };
 
 static spinlock_t nv_rs_pending_waits_lock;
@@ -302,6 +303,10 @@ int main(void) {
     nv_rs_semsurf_wait_cb_work(&wcb->signal_work);
     assert(!list_empty(&gem.fence_signal_list) && queued_wq_work == &wcb->signal_work);
     assert(wcb->refs.refs == 2 && !atomic_read(&gem.fence_signal_err));
+    assert(wcb->retry_us == 1000);
+    for (unsigned i = 0; i < 6; i++)
+        nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(wcb->retry_us == 16000 && wcb->refs.refs == 2);
     mock_signal_rc = 0;
     nv_rs_semsurf_wait_cb_work(queued_wq_work);
     assert(signaled_log_n == 2 && signaled_log[1] == 100);
@@ -648,6 +653,7 @@ struct nv_rs_semsurf_wait_cb {
     u64 post_wait_value;
     bool fired;
     bool drop_only;
+    unsigned int retry_us;
 };
 struct drm_nvidia_semsurf_fence_wait_params {
     u32 fence_context_handle;
@@ -1474,6 +1480,7 @@ struct nv_rs_semsurf_wait_cb {
     u64 post_wait_value;
     bool fired;
     bool drop_only;
+    unsigned int retry_us;
 };
 struct drm_nvidia_semsurf_fence_wait_params {
     u32 fence_context_handle;
