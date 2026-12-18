@@ -384,14 +384,16 @@ struct nv_rs_dp_dsc_plan {
 
 static bool ca_multi;
 module_param(ca_multi, bool, 0444);
-MODULE_PARM_DESC(ca_multi, "GB202 two additional single-tile displays after the boot head");
-static bool hp_x34_165;
-module_param(hp_x34_165, bool, 0444);
-MODULE_PARM_DESC(hp_x34_165, "Use RGB 8 bpc on the HP X34 915870 kHz mode");
-
-static bool hp_sst_trial;
-module_param(hp_sst_trial, bool, 0444);
-MODULE_PARM_DESC(hp_sst_trial, "Try explicit DP SST setup on the single GB202 HP X34 test output");
+MODULE_PARM_DESC(ca_multi, "CA7D independent secondary display tiles");
+static bool ca_rgb8;
+module_param(ca_rgb8, bool, 0444);
+MODULE_PARM_DESC(ca_rgb8, "Prefer an 8 bpc SDR link on CA7D external DP and HDMI");
+static bool ca_sst;
+module_param(ca_sst, bool, 0444);
+MODULE_PARM_DESC(ca_sst, "CA7D firmware DisplayPort SST handover");
+/* Backward compatibility for existing installations and boot profiles. */
+module_param_named(hp_x34_165, ca_rgb8, bool, 0444);
+module_param_named(hp_sst_trial, ca_sst, bool, 0444);
 
 static bool virtual_display = true;
 module_param(virtual_display, bool, 0444);
@@ -932,6 +934,8 @@ struct nv_rs_kms_device {
 	bool cursor_ready[NV_RS_KMS_MAX_HEADS];
 	u32 num_heads;
 	u32 boot_display_mask;
+	/* Captured before the first KMS client. Zero means no unique DP owner. */
+	u32 ca_boot_dpy, ca_boot_head, ca_boot_sor;
 	u32 dsc_teardown_sink_mask;      /* displayId bits needing DPCD 0x00160 = 0 */
 	u32 dsc_teardown_fec_mask;       /* displayId bits needing DP_CONFIGURE_FEC(false) */
 	u32 dsc_teardown_fec_ready_mask; /* displayId bits needing DPCD 0x00120 = 0 */
@@ -1416,6 +1420,87 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
+/* A connector ID and a serializer index are independent of the head.
+ * Only adopt an unambiguous external DP owner; never detach a guessed SOR. */
+static bool ca_dp_route_matches(u32 ctrl, u32 head)
+{
+	u32 proto = (ctrl >> 8) & 0xfU;
+
+	return head < 4U && (ctrl & 0xffU) == BIT(head) &&
+	       (proto == NVDISP_SOR_PROTO_DP_A || proto == NVDISP_SOR_PROTO_DP_B);
+}
+
+static void ca_capture_boot_route(struct nv_rs_kms_device *dev, u32 heads)
+{
+	u32 dpy = dev->boot_display_mask;
+	u32 count = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+	u32 head, sor, found = 0;
+	void __iomem *bar = dev->disp_bar0;
+
+	dev->ca_boot_dpy = 0;
+	if (!ca_sst || dev->caps.core_channel_class != 0xca7dU ||
+	    !bar || !dev->hw_channels_ready || !dpy || (dpy & (dpy - 1U)))
+		return;
+	for (sor = 0; sor < count && sor < 4U; sor++) {
+		u32 ctrl = readl(bar + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U);
+
+		for (head = 0; head < heads && head < 4U; head++) {
+			u32 id;
+
+			if (!ca_dp_route_matches(ctrl, head))
+				continue;
+			id = readl(bar + NVDISP_CORE_HEAD_BASE + head * 0x800U +
+				   NVDISP_HEAD_SET_DISPLAY_ID0);
+			if (id && id != dpy)
+				continue;
+			if (++found > 1U)
+				return;
+			dev->ca_boot_head = head;
+			dev->ca_boot_sor = sor;
+		}
+	}
+	if (found == 1U)
+		dev->ca_boot_dpy = dpy;
+}
+
+/* Keep the firmware head available for its monitor even if a client lists
+ * HDMI first. Other displays can use either of the two single-tile heads. */
+static u32 ca_possible_heads(const struct nv_rs_kms_device *dev, u32 dpy,
+			     u32 connected, u32 mask)
+{
+	u32 primary, others;
+
+	if (!ca_multi || !dev->ca_boot_dpy || !(connected & dev->ca_boot_dpy))
+		return mask;
+	primary = BIT(dev->ca_boot_head);
+	others = mask & ~primary;
+	if (!(mask & primary) || !others)
+		return mask;
+	if (dpy == dev->ca_boot_dpy)
+		return primary;
+	/* Reserve only as many secondary heads as we have free tiles. */
+	mask = others & -others;
+	others &= ~mask;
+	return mask | (others & -others);
+}
+
+/* Manual mode persists until reset. An inactive software head alone
+ * does not prove its SOR detached after a failed modeset. */
+static bool ca_can_switch_sst(struct nv_rs_kms_device *dev)
+{
+	u32 i, count = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+
+	if (dev->dp_uhbr_capable || !dev->disp_bar0 || count > 4U)
+		return false;
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+		if (dev->heads[i].hw_active || dev->heads[i].hw_detach_pending)
+			return false;
+	for (i = 0; i < count; i++)
+		if (readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + i * 0x20U) & 0xffU)
+			return false;
+	return true;
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1725,6 +1810,7 @@ win_crc_notifier:
 				 * it.  win_ready[] stays set so teardown still frees
 				 * every object that was allocated. */
 				dev->hw_channels_ready = core_init_ok;
+				ca_capture_boot_route(dev, head_count);
 			} else {
 				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
@@ -3146,7 +3232,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->dpy_id = dpy_id;
 		c->physical_index = U32_MAX; /* GET_CONNECTOR may not supply an index. */
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
-		c->possible_heads = head_mask;
+		c->possible_heads = ca_possible_heads(dev, dpy_id, connected_mask, head_mask);
 		c->connected = (connected_mask & dpy_id) ? 1 : 0;
 
 		memset(&tp, 0, sizeof(tp));
@@ -5622,27 +5708,21 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 
 try_uncomp_sst:
-	/* Opt-in initial output only. SET_MANUAL_DISPLAYPORT changes the
-	 * whole device until reset. Never switch an already active display. */
+	/* Only the firmware display can request a global SST transition. */
 #ifdef __KERNEL__
-	if (hp_sst_trial && !dev->dp_manual_enabled && !prev_dsc_enabled &&
-	    dev->caps.core_channel_class == 0xca7dU && dpy_id == 0x800U &&
-	    head == 0U && mode && mode->hdisplay == 3440 && mode->vdisplay == 1440 &&
-	    (pclk_hz == 320790000ULL || (hp_x34_165 && pclk_hz == 915870000ULL)) && have_sink_caps && caps_ok && !uncomp_exceeded &&
-	    sink_max_bw == 0x1eU && sink_max_lanes == 4U && (rx_caps[1] & 0x80U)) {
-		u32 i, bw = 0, tu = 0, wm = 0, hb = 0, vb = 0;
+	if (dev->ca_boot_dpy && dev->ca_boot_dpy == dpy_id &&
+	    head == dev->ca_boot_head && !dev->dp_manual_enabled &&
+	    !prev_dsc_enabled && mode && have_sink_caps && caps_ok &&
+	    !uncomp_exceeded && (rx_caps[1] & 0x80U) && ca_can_switch_sst(dev)) {
+		u32 bw = 0, tu = 0, wm = 0, hb = 0, vb = 0;
 		int rc = 0;
 		u8 power = 0;
 
-		for (i = 0; i < NV_RS_KMS_MAX_HEADS; ++i) {
-			if (dev->heads[i].hw_active || dev->heads[i].hw_detach_pending)
-				return false;
-		}
 		if (!kms_dp_select_sst_rate(caps, caps_len, true, false,
 					    eff_max_bw, eff_max_lanes, mode,
 					    pclk_hz, req_bps, is_10bpc,
 					    &bw, &tu, &wm, &hb, &vb, &rc)) {
-			pr_warn_once("hpsst: preflight failed rc=%d\n", rc);
+			pr_warn_once("ca-sst: preflight failed rc=%d\n", rc);
 			return false;
 		}
 		if (kms_dp_aux_transfer_gsp(dev, dpy_id, 0x600, &power, 1, false)) {
@@ -5700,17 +5780,10 @@ try_uncomp_sst:
 		/* NVIDIA DP SST only flushes an attached head. After the
 		 * separate firmware detach, there is no active SOR to flush. */
 #ifdef __KERNEL__
-		if (hp_sst_trial && dpy_id == 0x800U && head == 0U && sor == 1U &&
-		    dev->caps.core_channel_class == 0xca7dU && !dev->heads[head].hw_active &&
-		    !dev->heads[head].hw_detach_pending && dev->heads[head].hw_dpy_id == dpy_id &&
-		    readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U) == 0U) {
-			attached = false;
-		}
-#endif
-#ifdef __KERNEL__
-		if (ca_multi && dpy_id == 0x200U && sor < 4U &&
-			dev->caps.core_channel_class == 0xca7dU && !dev->heads[head].hw_active &&
-			!(readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U) & 0xffU))
+		if (dev->ca_boot_dpy && (ca_multi || dev->ca_boot_dpy == dpy_id) &&
+		    sor < 4U && !dev->heads[head].hw_active &&
+		    !dev->heads[head].hw_detach_pending &&
+		    !(readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U) & 0xffU))
 			attached = false;
 #endif
 		flush_entered = attached && kms_set_sor_flush_mode_gsp(dev, sor, head, true);
@@ -5957,10 +6030,10 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 /* The GOP can leave a core-to-window interlock set. Our independent
  * updates have no matching interlocked window update (NVCA7D 0x218/21c).
  * Clear both fields before the first detach and the following modeset. */
-static void hp_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
+static void ca_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
 {
 #ifdef __KERNEL__
-	if (hp_sst_trial && (head == 0U || ca_multi) && dev->caps.core_channel_class == 0xca7dU) {
+	if (dev->ca_boot_dpy && (head == dev->ca_boot_head || ca_multi)) {
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x218U, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x21cU, 0U);
 	}
@@ -6019,7 +6092,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	}
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
-	hp_independent_core_update(dev, head);
+	ca_independent_core_update(dev, head);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			NVDISP_CORE_UPDATE, 0U);
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
@@ -6173,25 +6246,103 @@ static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *dev, u32 dpy_id
 	return 0;
 }
 
-/* 915.87 MHz RGB needs 27.476 Gbit/s at 10 bpc but 21.981 at 8.
- * Keep the rendering format and select the wire depth independently. */
-static bool hp_x34_rgb8(const struct nv_rs_kms_device *dev, u32 dpy, u32 type,
-						const struct nv_rs_kms_mode_timings *mode)
+/* An explicit wire format policy must agree at validation and submission.
+ * The framebuffer format and the link depth are independent. */
+static bool ca_use_rgb8(const struct nv_rs_kms_device *dev, u32 dpy, u32 type)
 {
-#ifdef __KERNEL__
-	/* Stay within HDMI 2.0 TMDS and DP 1.2 bandwidth for the side displays. */
-	if (ca_multi && dev->caps.core_channel_class == 0xca7dU &&
-		((dpy == 0x100U && type == NV_RS_KMS_CONN_HDMI) ||
-		 (dpy == 0x200U && type == NV_RS_KMS_CONN_DP)))
-		return true;
-	return hp_sst_trial && hp_x34_165 && dev->caps.core_channel_class == 0xca7dU &&
-		   type == NV_RS_KMS_CONN_DP && dpy == 0x800U && mode &&
-		   mode->hdisplay == 3440 && mode->vdisplay == 1440 &&
-		   mode->pixel_clock_khz == 915870U;
-#else
-	(void)dev; (void)dpy; (void)type; (void)mode;
-	return false;
-#endif
+	if (!dev->ca_boot_dpy || !ca_rgb8)
+		return false;
+	if (dpy == dev->ca_boot_dpy)
+		return type == NV_RS_KMS_CONN_DP;
+	return ca_multi && (type == NV_RS_KMS_CONN_DP || type == NV_RS_KMS_CONN_HDMI);
+}
+
+/* CA7D has four tiles. Keep the firmware pair reserved and select a free
+ * tile from the other two, taking both head and window ownership into account.
+ * Never base this choice on connector order or a display ID. */
+static int ca_secondary_tile(void __iomem *bar, u32 head, u32 win)
+{
+	u32 j, used = 0;
+
+	for (j = 0; j < 4U; j++)
+		if (j != head)
+			used |= readl(bar + NVDISP_CORE_HEAD_BASE + j * 0x800U + 0x60U);
+	for (j = 0; j < 8U; j++)
+		if (j != win)
+			used |= readl(bar + NVDISP_CORE_WIN_SET_CTRL_BASE + j * 0x80U + 0x14U);
+	if (!(used & BIT(2)))
+		return 2;
+	if (!(used & BIT(3)))
+		return 3;
+	return -EBUSY;
+}
+
+/* A secondary modeset needs an already programmed firmware head. Check
+ * this in atomic_check and again under commit_lock before touching hardware.
+ * A physically unplugged boot display must not strand the other outputs.
+ */
+static int ca_check_route(const struct nv_rs_kms_device *dev, u32 dpy, u32 head)
+{
+	u32 primary = dev->ca_boot_head;
+	u32 mask;
+
+	if (!ca_multi || !dev->ca_boot_dpy || kms_dp_is_disconnected(dev, dev->ca_boot_dpy))
+		return 0;
+	mask = ca_possible_heads(dev, dpy, dev->ca_boot_dpy, BIT(dev->num_heads) - 1U);
+	if (head >= NV_RS_KMS_MAX_HEADS || !(mask & BIT(head)))
+		return -EINVAL;
+	if (dpy == dev->ca_boot_dpy)
+		return 0;
+	if (!dev->heads[primary].hw_active || dev->heads[primary].hw_detach_pending ||
+	    dev->heads[primary].hw_dpy_id != dev->ca_boot_dpy)
+		return -EINVAL;
+	return 0;
+}
+
+int nv_rs_kms_check_route(struct nv_rs_kms_device *dev, u32 dpy, u32 head,
+			  u32 *required_heads)
+{
+	int ret;
+
+	*required_heads = 0;
+	mutex_lock(&dev->commit_lock);
+	ret = ca_check_route(dev, dpy, head);
+	if (!ret && ca_multi && dev->ca_boot_dpy && dpy != dev->ca_boot_dpy &&
+	    !kms_dp_is_disconnected(dev, dev->ca_boot_dpy))
+		*required_heads = BIT(dev->ca_boot_head);
+	mutex_unlock(&dev->commit_lock);
+	return ret;
+}
+EXPORT_SYMBOL(nv_rs_kms_check_route);
+
+struct ca_boot_state {
+	u32 sor, window, display, cursor;
+};
+
+/* Best effort only. Restoring the old Core bindings cannot undo a lost
+ * physical link. Keep the binding pending for detach on the next attempt.
+ */
+static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
+			    const struct ca_boot_state *boot)
+{
+	u32 hbase = NVDISP_CORE_HEAD_BASE + head * 0x800U;
+	u32 sor = NVDISP_CORE_SOR_SET_CTRL_BASE + dev->ca_boot_sor * 0x20U;
+
+	dev->heads[head].hw_detach_pending = true;
+	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U))
+		return;
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, sor, boot->sor);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			NVDISP_CORE_WIN_SET_CTRL_BASE + head * 0x80U, boot->window);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_CTRL_CURSOR, boot->cursor);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, boot->display);
+	ca_independent_core_update(dev, head);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0U);
+	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+	if (!nvdisp_pb_wait_idle(dev->disp_bar0, dev->core_put))
+		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u restore timed out\n", head);
 }
 
 /* Side-effect-free mode validation shared between DRM mode_valid / atomic_check
@@ -6242,7 +6393,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return 0;
 
 	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format) &&
-			!hp_x34_rgb8(dev, dpy_id, connector_type, mode);
+			!ca_use_rgb8(dev, dpy_id, connector_type);
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 	sor_proto = kms_query_or_protocol_gsp(dev, dpy_id, connector_type, tmds_hz);
 	if (sor_proto != NVDISP_SOR_PROTO_DP_A && sor_proto != NVDISP_SOR_PROTO_DP_B)
@@ -6639,7 +6790,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * display command error on TU106, so the new ones must not be gated on
 		 * C67D. */
 		bool is_c57d_plus = dev->caps.core_channel_class >= 0xc57dU;
-		bool rgb8 = hp_x34_rgb8(dev, commit->dpy_id, commit->connector_type, m);
+		struct ca_boot_state boot = {0};
+		int secondary_tile = 0;
+		bool adopted = false;
+		bool rgb8 = ca_use_rgb8(dev, commit->dpy_id, commit->connector_type);
 		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format) && !rgb8;
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
 		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
@@ -6687,56 +6841,44 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				return vrc;
 			}
 		}
-#ifdef __KERNEL__
-		/* The firmware can leave a running head with a scaled boot
-		 * viewport. Retire that binding in its own update, only when
-		 * the cache identifies this exact external DP output. */
-		if (hp_sst_trial && !dev->dp_manual_enabled &&
-		    dev->caps.core_channel_class == 0xca7dU && head == 0U &&
-		    commit->connector_type == NV_RS_KMS_CONN_DP && commit->dpy_id == 0x800U &&
-		    (pclk_hz == 320790000ULL || (hp_x34_165 && pclk_hz == 915870000ULL)) && !hs->hw_active && !hs->hw_dpy_id &&
-		    !hs->hw_detach_pending && max_sors > 1U) {
-			void __iomem *hb = core_ctrl + hbase;
-			u32 boot_id = readl(hb + NVDISP_HEAD_SET_DISPLAY_ID0);
-			u32 boot_sor = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE + 0x20U);
-			u32 owner = readl(core_ctrl + NVDISP_CORE_WIN_SET_CTRL_BASE);
+		if (ca_check_route(dev, commit->dpy_id, head))
+			return -EINVAL;
+		if (dev->ca_boot_dpy && commit->connector_type == NV_RS_KMS_CONN_DP &&
+		    commit->dpy_id == dev->ca_boot_dpy && head == dev->ca_boot_head &&
+		    !dev->dp_manual_enabled && !hs->hw_active && !hs->hw_dpy_id &&
+		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
+			u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
+			u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
+					 dev->ca_boot_sor * 0x20U);
+			u32 owner = readl(core_ctrl + NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U);
 
-			if ((boot_id == commit->dpy_id ||
-			     (boot_id == 0 && dev->boot_display_mask == commit->dpy_id)) &&
-			    (boot_sor & 0xfffU) == 0x801U && (owner & 0xfU) == 0U) {
-				hs->hw_sor = 1U;
+			/* Recheck ownership immediately before the first detach. */
+			if ((!boot_id || boot_id == commit->dpy_id) &&
+			    ca_dp_route_matches(ctrl, head) && (owner & 0xfU) == head) {
+				/* Reserve detach plus the largest follow-up before blanking. */
+				if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 800U))
+					return -EBUSY;
+				boot.sor = ctrl;
+				boot.window = owner;
+				boot.display = boot_id;
+				boot.cursor = readl(core_ctrl + hbase + NVDISP_HEAD_SET_CTRL_CURSOR);
+				hs->hw_sor = dev->ca_boot_sor;
 				hs->hw_dpy_id = commit->dpy_id;
 				hs->hw_detach_pending = true;
+				adopted = true;
 			}
 		}
-#endif
-		/* The boot display owns tiles/physical windows 0 and 1.
-		 * Use separate, unowned pairs for the other two heads. */
-		if (ca_multi && dev->caps.core_channel_class == 0xca7dU && head != 0U) {
-			u32 j, mask = BIT(head + 1U);
-
-			if (head > 2U || !dev->heads[0].hw_active ||
-				dev->heads[0].hw_dpy_id != 0x800U ||
-				(commit->dpy_id != 0x100U && commit->dpy_id != 0x200U))
-				return -EINVAL;
-			for (j = 0; j < 4U; j++)
-				if (j != head && (readl(core_ctrl + 0x2060U + j * 0x800U) & mask))
-					return -EBUSY;
-			for (j = 0; j < 8U; j++)
-				if (j != win && (readl(core_ctrl + 0x1014U + j * 0x80U) & mask))
-					return -EBUSY;
+		if (ca_multi && dev->ca_boot_dpy && head != dev->ca_boot_head) {
+			secondary_tile = ca_secondary_tile(core_ctrl, head, win);
+			if (secondary_tile < 0)
+				return secondary_tile;
 		}
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
 			return -EBUSY;
-#ifdef __KERNEL__
-		if (hp_sst_trial && !dev->dp_manual_enabled && head == 0U &&
-		    dev->caps.core_channel_class == 0xca7dU && commit->dpy_id == 0x800U &&
-		    hs->hw_sor == 1U && hs->hw_dpy_id == commit->dpy_id && !hs->hw_active) {
-			/* GET catching PUT only confirms command consumption. */
+		/* GET catching PUT only confirms consumption of the boot detach. */
+		if (adopted)
 			msleep(40);
-		}
-#endif
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
+		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
 		/* Tear down prior audio only after mode validation, Core quiesce, and
 		 * Core ring space checks succeed so a rejected/busy modeset never mutes
@@ -6796,6 +6938,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 							hs->hw_dsc_enabled, &hs->pending_dsc_plan);
 		}
 		if (!link_ok) {
+			if (adopted)
+				ca_restore_boot(dev, head, &boot);
 			/* Any prior active/pending-detach compressed head was already quiesced
 			 * above; tear down any remaining pending sink/FEC cleanup for this display,
 			 * and keep its bit armed in hw_pending_cleanup_dpy_mask if rollback fails
@@ -6818,8 +6962,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 			hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
 		}
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
-					 hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
+		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
+						   hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
 			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
 			hs->hw_active = false;
 			hs->hw_dsc_enabled = false;
@@ -6827,8 +6971,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			return -EBUSY;
 		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
-		if (ca_multi && dev->caps.core_channel_class == 0xca7dU && head != 0U) {
-			u32 tile = head + 1U;
+		if (secondary_tile > 0) {
+			u32 tile = (u32)secondary_tile;
 
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x60U, BIT(tile));
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x1014U + win * 0x80U, BIT(tile));
@@ -6858,8 +7002,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CONTROL_OR, ctrl_or);
 #ifdef __KERNEL__
-		if (hp_sst_trial && hp_x34_165 && (commit->dpy_id == 0x800U || ca_multi) &&
-			dev->caps.core_channel_class == 0xca7dU) {
+		if (dev->ca_boot_dpy && ca_rgb8 && (head == dev->ca_boot_head || ca_multi)) {
 			/* NVCA7D_HEAD_SET_DITHER_CONTROL: 8-bit dynamic error accumulation. */
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x18U,
 							rgb8 && nvdisp_fourcc_is_10bpc(commit->fb_format) ? 0x11U : 0U);
@@ -6947,7 +7090,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		kms_hw_push_dsc_core(dev, hbase, &hs->pending_dsc_plan);
 		kms_hw_push_cursor_core(dev, hbase, commit);
 
-		hp_independent_core_update(dev, head);
+		ca_independent_core_update(dev, head);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);

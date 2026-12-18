@@ -3650,6 +3650,7 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 			if (need_validate) {
 				struct nv_rs_kms_mode_timings tm;
 				u32 dpy_id = 0U, conn_type = 0U, sor_index = 0U, ci;
+				u32 required;
 
 				for (ci = 0; ci < nv_dev->num_connectors; ci++) {
 					struct nv_rs_drm_connector *nv_conn =
@@ -3666,6 +3667,17 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 						sor_index = nv_conn->info.sor_index;
 						break;
 					}
+				}
+				if (nv_rs_kms_check_route(nv_dev->kms_dev, dpy_id,
+							  to_nv_crtc(crtc)->head, &required))
+					return -EINVAL;
+				if (required) {
+					struct drm_crtc *primary = &nv_dev->crtcs[__ffs(required)].base;
+					struct drm_crtc_state *next =
+						drm_atomic_get_new_crtc_state(state, primary);
+
+					if (next && !next->active)
+						return -EINVAL;
 				}
 				nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
 				if (nv_kms.validate_mode(nv_dev->kms_dev, dpy_id, conn_type,
