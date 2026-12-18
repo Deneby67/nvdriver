@@ -11,6 +11,18 @@ SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia/rmapi_node.c"
 
 
 class DescriptorReply(unittest.TestCase):
+    def test_rejected_import_does_not_require_pinnable_reply(self):
+        text = SOURCE.read_text()
+        begin = text.index("        pp.status = nv_rs_rmapi_os_lock_user_pages", text.index("static long nv_rs_rmapi_ioctl("))
+        end = text.index("\n    }", begin)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "admission"
+            subprocess.run(
+                [os.getenv("CC", "cc"), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                check=True, text=True, input=ADMISSION.replace("ADMIT", text[begin:end]),
+            )
+            subprocess.run([exe], check=True)
+
     def test_copy_across_pages_and_partial_pin(self):
         text = SOURCE.read_text()
         begin = text.index("struct nv_rs_desc_reply {")
@@ -87,6 +99,48 @@ int main(void)
     assert(nv_rs_desc_reply_pin(&out, (void *)PAGE_SIZE, sizeof(block)) == 0 && out.count == 1);
     nv_rs_desc_reply_copy(&out, block, sizeof(block));
     assert(!memcmp(mem[0].data, block, sizeof(block)) && !pins && !out.count);
+    return 0;
+}
+"""
+
+ADMISSION = r"""
+#include <assert.h>
+#define NV_RS_STATUS_INVALID_ADDRESS 0x1e
+struct { int command, size; } request;
+struct { int address, pages, writable, token, status; } pp;
+static int desc_reply, user, backing_status, reply_status, reply_calls;
+static int nv_rs_rmapi_os_lock_user_pages(int a, int p, int w, int *token)
+{
+    *token = backing_status ? 0 : 123;
+    return backing_status;
+}
+static int nv_rs_desc_reply_pin(int *reply, int user, int size)
+{
+    ++reply_calls;
+    return reply_status;
+}
+static void admit(void)
+{
+ADMIT
+}
+int main(void)
+{
+    request.command = 0x4a;
+    reply_status = -1;
+    backing_status = 0x51;
+    admit();
+    assert(pp.status == 0x51 && !reply_calls && !pp.token);
+    backing_status = 0;
+    admit();
+    assert(pp.status == NV_RS_STATUS_INVALID_ADDRESS && reply_calls == 1);
+    /* A refused reply leaves the token owned by ioctl cleanup, not RM. */
+    assert(pp.token == 123);
+    reply_status = 0;
+    admit();
+    assert(!pp.status && reply_calls == 2 && pp.token == 123);
+    request.command = 0x27;
+    admit();
+    assert(!pp.status && reply_calls == 2);
     return 0;
 }
 """

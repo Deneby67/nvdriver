@@ -10988,12 +10988,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         }
     }
     if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp)) {
-        if (request.command == 0x4a) {
-            result = nv_rs_desc_reply_pin(&desc_reply, user, request.size);
-            if (result)
-                goto out;
-        }
         pp.status = nv_rs_rmapi_os_lock_user_pages(pp.address, pp.pages, pp.writable, &pp.token);
+        /* Rejections need only ordinary copyout, including to writable I/O mappings.
+         * Successful imports must secure the reply before RM can take the token. */
+        if (request.command == 0x4a && !pp.status &&
+            nv_rs_desc_reply_pin(&desc_reply, user, request.size))
+            pp.status = NV_RS_STATUS_INVALID_ADDRESS;
     }
     result = nv_rs_rmapi_hint_for_build_version(file_owner, request.command, top, request.size);
     if (result)
