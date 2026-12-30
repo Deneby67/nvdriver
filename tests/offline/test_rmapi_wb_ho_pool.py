@@ -1552,6 +1552,8 @@ int main(void)
     push_chunk(&nv_rs_wb_ho_pool, 16, 16);
     push_chunk(&nv_rs_pat_pool, 64, 32);
     push_chunk(&nv_rs_pat_pool, 96, 32);
+    /* PAT reservations only claim scrubbed chunks, so let the worker clean the dirty ones first. */
+    nv_rs_ho_scrub_work_fn(&nv_rs_pat_pool.scrub_work);
     {
         u64 c_wb = 0, c_wbho = 0, c_pat = 0;
 
@@ -1605,6 +1607,7 @@ int main(void)
               "sc5: PAT cannot reuse WB_HO pages");
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         push_chunk(&nv_rs_pat_pool, 64, 32);
+        g_wc_mb_calls = 0;
         nv_rs_ho_scrub_work_fn(&nv_rs_pat_pool.scrub_work);
         CHECK(g_wc_mb_calls == 1, "sc5: WC PAT scrub issued trailing mb()");
     }

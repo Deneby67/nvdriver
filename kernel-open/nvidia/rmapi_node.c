@@ -2930,27 +2930,6 @@ static const struct nv_rs_ho_pool_cfg nv_rs_wb_ho_pool_cfg = {
 static struct nv_rs_ho_pool nv_rs_pat_pool = NV_RS_HO_POOL_INIT(&nv_rs_pat_pool_cfg);
 static struct nv_rs_ho_pool nv_rs_wb_ho_pool = NV_RS_HO_POOL_INIT(&nv_rs_wb_ho_pool_cfg);
 
-static int nv_rs_pat_stats_get(char *buf, const struct kernel_param *kp)
-{
-    u64 clean, scrubbed, reused;
-
-    (void)kp;
-    spin_lock(&nv_rs_pat_pool.lock);
-    clean = nv_rs_pat_pool.clean_pages;
-    scrubbed = nv_rs_pat_pool.scrubbed_pages;
-    reused = nv_rs_pat_pool.reused_pages;
-    spin_unlock(&nv_rs_pat_pool.lock);
-    return scnprintf(buf, PAGE_SIZE, "clean=%llu scrubbed=%llu reused=%llu\n",
-                     (unsigned long long)clean, (unsigned long long)scrubbed,
-                     (unsigned long long)reused);
-}
-
-static const struct kernel_param_ops nv_rs_pat_stats_ops = {
-    .get = nv_rs_pat_stats_get,
-};
-module_param_cb(pat_pool_stats, &nv_rs_pat_stats_ops, NULL, 0444);
-MODULE_PARM_DESC(pat_pool_stats, "PAT pages ready now, scrubbed and reused since initialization");
-
 static inline struct nv_rs_ho_pool *nv_rs_ho_pool_from_shrinker(struct shrinker *s)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
@@ -3774,6 +3753,31 @@ static void nv_rs_ho_pool_exit(struct nv_rs_ho_pool *pool)
     WARN_ON_ONCE(atomic64_read(&pool->in_scrub_total) != 0);
     smp_store_release(&pool->inited, false);
 }
+
+static int nv_rs_pat_stats_get(char *buf, const struct kernel_param *kp)
+{
+    u64 clean = 0, scrubbed = 0, reused = 0;
+
+    (void)kp;
+    /* Module parameters can be read before module init runs. The pool lock is set up in
+     * nv_rs_ho_pool_init(), so report zeros until `inited` is published. */
+    if (smp_load_acquire(&nv_rs_pat_pool.inited)) {
+        spin_lock(&nv_rs_pat_pool.lock);
+        clean = nv_rs_pat_pool.clean_pages;
+        scrubbed = nv_rs_pat_pool.scrubbed_pages;
+        reused = nv_rs_pat_pool.reused_pages;
+        spin_unlock(&nv_rs_pat_pool.lock);
+    }
+    return scnprintf(buf, PAGE_SIZE, "clean=%llu scrubbed=%llu reused=%llu\n",
+                     (unsigned long long)clean, (unsigned long long)scrubbed,
+                     (unsigned long long)reused);
+}
+
+static const struct kernel_param_ops nv_rs_pat_stats_ops = {
+    .get = nv_rs_pat_stats_get,
+};
+module_param_cb(pat_pool_stats, &nv_rs_pat_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(pat_pool_stats, "PAT pages ready now, scrubbed and reused since initialization");
 
 static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit,
                                        enum nv_rs_pool_kind claim_kind, u64 *local_claim)
