@@ -24258,6 +24258,14 @@ mod pr10_tests {
     }
 
     impl OsMemory for TestOs {
+        fn supports_user_page_cache(&self, _: u32) -> bool {
+            true
+        }
+
+        fn flush_user_page_cache(&mut self, _: u32) -> bool {
+            true
+        }
+
         fn page_dma(&mut self, _: u32, _: OsToken, index: u64) -> Result<u64, nv_rs_abi::NvStatus> {
             self.lookups.push((index, 0));
             if self.fail_dma_at == Some(index) || !self.gtt {

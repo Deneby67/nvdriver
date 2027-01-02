@@ -901,7 +901,6 @@ fn cleanup_pending_tgp_restores_for_test() {
 }
 impl Slot {
     fn begin_boot(&self, gpu_id: u32) {
-        crate::rmapi_node::memory_os::invalidate_suspended_cache(gpu_id);
         self.gpu_id.store(gpu_id, Ordering::Relaxed);
         self.dma_leaked.store(false, Ordering::Relaxed);
         self.retirement_pending.store(false, Ordering::Release);
@@ -8460,6 +8459,7 @@ fn boot(
                 run_ga10x_pcie_gen_hook,
             );
         }
+        state.cache_owner = gpu_id;
         g.gsp = match ga10x_gsp::boot(state, pci, suspend_gen) {
             Ok(mut gsp) => {
                 ga10x_gsp::clear_pcie_gen_hook(&mut gsp);
@@ -10122,9 +10122,13 @@ mod tests {
         confirm_suspended_cache(8);
         SLOTS[1].finish_teardown(0, 0, false, 0);
         SLOTS[0].begin_boot(7);
+        assert!(suspended_cache_clean(7));
+        ga10x_gsp::invalidate_before_cot_launch(7);
         assert!(!suspended_cache_clean(7));
         assert!(suspended_cache_clean(8));
         SLOTS[1].begin_boot(8);
+        assert!(suspended_cache_clean(8));
+        ga10x_gsp::invalidate_before_cot_launch(8);
         assert!(!suspended_cache_clean(8));
         reset_slots_for_test();
     }

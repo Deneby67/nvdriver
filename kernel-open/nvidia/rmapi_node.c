@@ -1529,6 +1529,7 @@ struct nv_rs_rmapi_alloc {
     u32 cache;
     bool contiguous;
     bool user_pinned;
+    bool cached_override;
     bool kms_pages;
     bool writable;
     /* Pre-mapped DMA addresses owned externally (e.g. imported PRIME DMA-BUF sg_table
@@ -4436,6 +4437,7 @@ void nv_rs_rmapi_os_release_retained(u64 token);
 void nv_rs_rmapi_os_abandon_pages(u64 token);
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token);
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
+bool nv_rs_rmapi_user_page_cache_override(u64 token, bool update, bool cached);
 static u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count);
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
 void nv_rs_rmapi_os_kernel_unmap(u64 token);
@@ -6364,6 +6366,23 @@ static u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count)
         status = 0;
     mmap_read_unlock(mm);
     return status;
+}
+
+/* Aliases share the pin even when their descriptors have been copied. */
+bool nv_rs_rmapi_user_page_cache_override(u64 token, bool update, bool cached)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    bool result = false;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (alloc) {
+        if (update)
+            alloc->cached_override = cached;
+        result = alloc->cached_override;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return result;
 }
 
 void nv_rs_rmapi_os_unlock_user_pages(u64 token)

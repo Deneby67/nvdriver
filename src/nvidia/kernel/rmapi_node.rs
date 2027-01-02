@@ -4193,7 +4193,7 @@ pub(crate) unsafe fn on_ga10x_dma_quiesced(
     unsafe {
         if let Some(node) = RMAPI_NODE_PTR.as_mut() {
             if let Some(regs) = retiring_regs {
-                node.retire_user_page_cache(gpu_id, || {
+                node.retire_user_page_cache(gpu_id, &mut memory_os::KernelOs, || {
                     if !memory_os::flush_retiring_user_pages(gpu_id, regs) {
                         return false;
                     }

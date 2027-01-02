@@ -3718,6 +3718,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     plan.mem.gpu,
                     plan.gpu,
                     gpu_cacheable,
+                    pages,
+                    os,
                 ) {
                     Ok((pte_kind, read_only, volatile)) => engine.map_space_sysmem_with_flags(
                         plan.gpu,
@@ -6951,12 +6953,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
-    pub fn retire_user_page_cache(&mut self, gpu: u32, evict: impl FnOnce() -> bool) {
+    pub fn retire_user_page_cache(
+        &mut self,
+        gpu: u32,
+        os: &mut dyn OsMemory,
+        evict: impl FnOnce() -> bool,
+    ) {
         let exports = self.exports.slots.iter_mut().flatten().filter_map(|slot| {
             let obj = slot.mem.as_mut()?;
             Some((obj.gpu, &mut obj.backing))
         });
-        self.classes.retire_user_page_cache(gpu, exports, evict);
+        self.classes.retire_user_page_cache(gpu, os, exports, evict);
     }
 
     #[inline(never)]
@@ -9893,6 +9900,7 @@ mod version_negotiation_tests {
     #[derive(Default)]
     struct TrackOs {
         deny_user_cache: bool,
+        cached_override: Option<OsToken>,
         pin_calls: usize,
         io_lookups: usize,
         export_fd: i32,
@@ -9903,6 +9911,12 @@ mod version_negotiation_tests {
     impl OsMemory for TrackOs {
         fn supports_user_page_cache(&self, _: u32) -> bool {
             !self.deny_user_cache
+        }
+        fn user_page_cache_override(&mut self, pages: OsToken, mark: Option<bool>) -> bool {
+            if let Some(mark) = mark {
+                self.cached_override = mark.then_some(pages);
+            }
+            self.cached_override == Some(pages)
         }
         fn alloc_pages(
             &mut self,
@@ -10217,8 +10231,20 @@ mod version_negotiation_tests {
         assert!(gpu_cacheable);
         // MAP_MEMORY_DMA 0x110 inherits the allocation default.
         for (flags, volatile) in [(0x110, false), (0x40110, true), (0x20110, false)] {
-            let attrs =
-                |gpu| memory::user_page_pte_attrs(true, flags, 0, 0, 0, 1, gpu, gpu_cacheable);
+            let mut attrs = |gpu| {
+                memory::user_page_pte_attrs(
+                    true,
+                    flags,
+                    0,
+                    0,
+                    0,
+                    1,
+                    gpu,
+                    gpu_cacheable,
+                    DESCRIPTOR_TOKEN,
+                    &mut os,
+                )
+            };
             assert_eq!(attrs(1).unwrap().2, volatile);
             if flags == 0x20110 {
                 assert_eq!(attrs(2), Err(status::NOT_SUPPORTED));
@@ -10584,7 +10610,7 @@ mod version_negotiation_tests {
         *gpu_cacheable = true;
         let mut attempts = 0;
         for success in [false, true] {
-            node.retire_user_page_cache(gpu, || {
+            node.retire_user_page_cache(gpu, &mut os, || {
                 attempts += 1;
                 success
             });
@@ -10594,6 +10620,11 @@ mod version_negotiation_tests {
             );
         }
         assert_eq!(attempts, 2);
+        assert!(os.user_page_cache_override(0xCAFE, Some(true)));
+        node.retire_user_page_cache(gpu, &mut os, || false);
+        assert!(os.user_page_cache_override(0xCAFE, None));
+        node.retire_user_page_cache(gpu, &mut os, || true);
+        assert!(!os.user_page_cache_override(0xCAFE, None));
 
         // Peer imports from FD 42 via 0x00003d06.
         let mut imp_top = [0u8; 32];

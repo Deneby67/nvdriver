@@ -15460,6 +15460,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub(super) fn retire_user_page_cache<'a>(
         &'a mut self,
         gpu: u32,
+        os: &mut dyn OsMemory,
         exports: impl Iterator<Item = (u32, &'a mut Backing)>,
         evict: impl FnOnce() -> bool,
     ) {
@@ -15469,7 +15470,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .filter_map(|rec| Some((rec.phys_gpu, rec.phys_backing.as_mut()?)));
         self.memory
-            .retire_user_page_cache(gpu, exports.chain(maps), evict);
+            .retire_user_page_cache(gpu, os, exports.chain(maps), evict);
     }
 
     pub(super) fn reserve_unconfirmed_dma_map(&mut self, record: DmaMapRecord) -> Option<usize> {

@@ -8552,6 +8552,8 @@ fn map_dma_ga10x(
                     mem.gpu,
                     g.gpu_id,
                     gpu_cacheable,
+                    pages,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
                 )
                 .map_err(|st| (st.0, 0, true))?;
             let kind = gpu_pte_kind(g, kind);

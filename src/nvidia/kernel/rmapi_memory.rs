@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_alloc_rusd(gpu_id: u32, count: u64, token_out: *mut u64, dma_out: *mut u64)
     -> u32;
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
+    #[cfg(not(test))]
+    fn nv_rs_rmapi_user_page_cache_override(token: u64, update: bool, cached: bool) -> bool;
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_kernel_unmap(token: u64);
@@ -806,6 +808,11 @@ impl OsMemory for KernelOs {
         return !PIN_FAILURES.blocked(_gpu) && crate::ga10x::get(_gpu).is_some_and(|g| g.is_gb20x());
         #[cfg(nv_rs_edu_guest)]
         false
+    }
+    #[cfg(not(test))]
+    fn user_page_cache_override(&mut self, pages: OsToken, mark: Option<bool>) -> bool {
+        // SAFETY: the C helper resolves the token under the allocation lock.
+        unsafe { nv_rs_rmapi_user_page_cache_override(pages, mark.is_some(), mark.unwrap_or(false)) }
     }
     fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
         PIN_FAILURES.flush(gpu, || {

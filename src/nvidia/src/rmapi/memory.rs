@@ -3696,6 +3696,10 @@ pub trait OsMemory {
     fn supports_user_page_cache(&self, _gpu: u32) -> bool {
         false
     }
+    /// Read the shared pin's override flag or set it before mapping and clear it after eviction.
+    fn user_page_cache_override(&mut self, _pages: OsToken, _mark: Option<bool>) -> bool {
+        false
+    }
     fn flush_user_page_cache(&mut self, _gpu: u32) -> bool {
         false
     }
@@ -9150,6 +9154,7 @@ impl<A: RmAlloc> Table<A> {
     pub(super) fn retire_user_page_cache<'a>(
         &'a mut self,
         gpu: u32,
+        os: &mut dyn OsMemory,
         retained: impl Iterator<Item = (u32, &'a mut Backing)>,
         evict: impl FnOnce() -> bool,
     ) {
@@ -9168,24 +9173,27 @@ impl<A: RmAlloc> Table<A> {
             .iter_mut()
             .flatten()
             .map(|(_, owner, b)| (*owner, b));
-        let mut cached =
-            handles
-                .chain(pins)
-                .chain(cpu)
-                .chain(retained)
-                .filter_map(|(owner, backing)| match backing {
-                    Backing::UserPages { gpu_cacheable, .. } if owner == gpu && *gpu_cacheable => {
-                        Some(gpu_cacheable)
+        let mut evict = Some(evict);
+        for (owner, backing) in handles.chain(pins).chain(cpu).chain(retained) {
+            if owner != gpu {
+                continue;
+            }
+            if let Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } = backing
+            {
+                if !*gpu_cacheable && !os.user_page_cache_override(*pages, None) {
+                    continue;
+                }
+                if let Some(flush) = evict.take() {
+                    if !flush() {
+                        return;
                     }
-                    _ => None,
-                });
-        let Some(first) = cached.next() else {
-            return;
-        };
-        if evict() {
-            *first = false;
-            for flag in &mut cached {
-                *flag = false;
+                }
+                *gpu_cacheable = false;
+                os.user_page_cache_override(*pages, Some(false));
             }
         }
     }
@@ -10287,7 +10295,9 @@ pub fn release(object: &Object, os: &mut dyn OsMemory, engine: &mut dyn Engine) 
         } => {
             // As for System, evict cached lines before the DMA mapping
             // disappears and the pinned pages can be reused.
-            if gpu_cacheable && !os.flush_user_page_cache(object.gpu) {
+            if (gpu_cacheable || os.user_page_cache_override(pages, None))
+                && !os.flush_user_page_cache(object.gpu)
+            {
                 // Detach the allocation and its DMA maps from both removal
                 // drains. Even unmapping a bounce buffer could copy stale data.
                 os.abandon_pages(object.gpu, pages);
@@ -10623,6 +10633,7 @@ pub fn user_page_cache_allowed(owner: u32, target: u32, gpu_cacheable: bool) -> 
 
 /// Inherit the uncached default on a foreign GPU. A forced cached
 /// mapping must have a matching release-time writeback owner.
+#[allow(clippy::too_many_arguments)]
 pub fn user_page_pte_attrs(
     turing_plus: bool,
     flags: u32,
@@ -10632,6 +10643,8 @@ pub fn user_page_pte_attrs(
     owner: u32,
     target: u32,
     gpu_cacheable: bool,
+    pages: OsToken,
+    os: &mut dyn OsMemory,
 ) -> Result<(u8, bool, bool), NvStatus> {
     let eligible = user_page_cache_allowed(owner, target, gpu_cacheable);
     let attrs = resolve_mapping_pte_attrs(
@@ -10643,7 +10656,10 @@ pub fn user_page_pte_attrs(
         pte_kind,
         virt_kind,
     )?;
-    if !eligible && !attrs.2 {
+    if !attrs.2
+        && (!user_page_cache_allowed(owner, target, os.supports_user_page_cache(owner))
+            || (!gpu_cacheable && !os.user_page_cache_override(pages, Some(true))))
+    {
         return Err(status::NOT_SUPPORTED);
     }
     Ok(attrs)
@@ -15535,7 +15551,9 @@ pub(super) mod tests {
     #[test]
     fn retiring_cache_requires_confirmation_for_the_original_gpu() {
         let mut table: Table = Table::new();
-        table.retire_user_page_cache(5, core::iter::empty(), || panic!("no cached pages"));
+        table.retire_user_page_cache(5, &mut NoOs, core::iter::empty(), || {
+            panic!("no cached pages")
+        });
         for handle in 1..=3 {
             let mut obj = user_pages_object(1, handle);
             if let Backing::UserPages { gpu_cacheable, .. } = &mut obj.backing {
@@ -15555,11 +15573,13 @@ pub(super) mod tests {
                 }
             )
         };
-        table.retire_user_page_cache(5, core::iter::empty(), || false);
+        table.retire_user_page_cache(5, &mut NoOs, core::iter::empty(), || false);
         assert!(cached(&table, 1) && cached(&table, 2));
-        table.retire_user_page_cache(5, core::iter::empty(), || true);
+        table.retire_user_page_cache(5, &mut NoOs, core::iter::empty(), || true);
         assert!(!cached(&table, 1) && !cached(&table, 2) && cached(&table, 3));
-        table.retire_user_page_cache(5, core::iter::empty(), || panic!("already evicted"));
+        table.retire_user_page_cache(5, &mut NoOs, core::iter::empty(), || {
+            panic!("already evicted")
+        });
     }
 
     #[test]
